@@ -588,6 +588,10 @@ mod tests {
 
     #[test]
     fn default_output_device_smoke() {
+        if std::env::var_os("NBSPEAK_SKIP_REAL_AUDIO_TESTS").is_some() {
+            println!("跳过真实输出设备冒烟测试（NBSPEAK_SKIP_REAL_AUDIO_TESTS）");
+            return;
+        }
         let mixer = Arc::new(Mutex::new(Mixer::<String>::new(MIX_BUFFER_SAMPLES)));
         {
             let mut guard = mixer.lock().unwrap();

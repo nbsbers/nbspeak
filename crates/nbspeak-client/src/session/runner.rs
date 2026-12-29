@@ -1600,6 +1600,10 @@ mod tests {
 
     #[test]
     fn integration_mic_session_second_session_subscribes_track_and_track_disappears_on_leave() {
+        if std::env::var_os("NBSPEAK_SKIP_REAL_AUDIO_TESTS").is_some() {
+            println!("跳过麦克风轨道集成测试（NBSPEAK_SKIP_REAL_AUDIO_TESTS）");
+            return;
+        }
         let _guard = integration_stack_guard();
         let Some((_livekit, _server)) = start_local_stack() else {
             return;

@@ -60,7 +60,10 @@ jobs:
         run: cargo build --workspace
 
       - name: 运行全部测试
-        run: cargo test --workspace
+        env:
+          # CI runner 没有音频设备：跳过真实输入/输出设备的冒烟测试与麦克风轨道集成测试
+          NBSPEAK_SKIP_REAL_AUDIO_TESTS: "1"
+        run: cargo test --workspace -- --test-threads=1
 
       - name: 无头截图冒烟
         shell: pwsh
