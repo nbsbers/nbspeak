@@ -71,6 +71,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: client-release
           cache-on-failure: true
 
       - name: 下载 GigaEdge 资源（含 SHA256 校验）
