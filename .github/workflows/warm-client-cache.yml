@@ -24,13 +24,13 @@ jobs:
     name: 缓存 rune CLI
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装 Rust 工具链（按 rust-toolchain.toml）
         run: rustup show
 
       - name: 缓存 rune CLI
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: target/rune-cli
           key: rune-cli-fbd2fa8c73c98b1a9f09ede28b907eb611edebab-windows
@@ -46,12 +46,19 @@ jobs:
     name: 预热客户端 release 缓存
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: 安装 protoc
-        uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ver = "37.1"
+          $zip = Join-Path $env:RUNNER_TEMP "protoc.zip"
+          Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v$ver/protoc-$ver-win64.zip" -OutFile $zip
+          $dir = Join-Path $env:RUNNER_TEMP "protoc"
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $protoc = Join-Path $dir "bin\protoc.exe"
+          $protoc | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding utf8
+          "PROTOC=$protoc" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
 
       - name: 安装 Rust 工具链（按 rust-toolchain.toml）
         run: rustup show
