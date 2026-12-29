@@ -11,8 +11,15 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use nbspeak_client::ui::{self, SCENES, UiState};
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // 一键更新的助手进程：等待旧进程退出 → 覆盖安装目录 → 启动新版本
+    if args.get(1).map(String::as_str) == Some("--apply-update") {
+        std::process::exit(nbspeak_client::update::run_apply_update(&args[2..]));
+    }
+    nbspeak_client::update::schedule_update_cleanup();
+
     // 链接冒烟模式：不开窗口，逐项验证原生依赖可加载后退出
-    if std::env::args().any(|arg| arg == "--selfcheck") {
+    if args.iter().any(|arg| arg == "--selfcheck") {
         let ok = selfcheck();
         if !ok {
             std::process::exit(1);

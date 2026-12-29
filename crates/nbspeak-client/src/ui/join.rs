@@ -8,6 +8,7 @@ use rune::{Cx, El, TextStyle, col, row, text};
 use rune_kit::{Button, ButtonVariant, Field, KitCx, TextInput};
 
 use super::state::{NICKNAME_MAX_LEN, ROOM_MAX_LEN, UiState};
+use crate::update::{CLIENT_VERSION, UpdateStatus};
 
 /// 提交加入：校验通过后置“加入中”并启动会话（会话事件经桥接层回写 UiState）。
 pub(crate) fn submit_from_ui(s: &mut UiState) {
@@ -58,11 +59,12 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .build(&k)
         .key("join-nickname-field");
 
-    // 加入按钮：加入中禁用并显示“加入中…”
+    // 加入按钮：加入中或更新期间禁用并显示“加入中…”/“加入”
+    let update_busy = s.update.is_busy();
     let submit_label = if s.joining { "加入中…" } else { "加入" };
     let submit = Button::new(submit_label)
         .variant(ButtonVariant::Submit)
-        .disabled(s.joining)
+        .disabled(s.joining || update_busy)
         .on_press(|s: &mut UiState| submit_from_ui(s))
         .build(&k)
         .key("join-submit");
@@ -109,6 +111,47 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
+    // 手动一键更新：不自动检查，点击后检查最新客户端发布并更新
+    let update_button = Button::new(s.update.button_label())
+        .variant(ButtonVariant::Neutral)
+        .disabled(update_busy || s.joining)
+        .on_press(|s: &mut UiState| s.start_update())
+        .build(&k)
+        .key("join-update");
+    let mut update_block = col()
+        .key("join-update-block")
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .key("join-version-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("当前版本 v{CLIENT_VERSION}"))
+                        .key("join-version")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .grow(1.0),
+                )
+                .child(update_button),
+        );
+    if let Some(message) = s.update.message() {
+        let color = if matches!(s.update, UpdateStatus::Failed(_)) {
+            c.warning.fg
+        } else {
+            c.text_muted
+        };
+        update_block = update_block.child(
+            text(message)
+                .key("join-update-status")
+                .font(k.ty.small)
+                .color(color)
+                .wrap(),
+        );
+    }
+
     col()
         .key("join-page")
         .w_full()
@@ -131,6 +174,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 ),
         )
         .child(form)
+        .child(update_block)
 }
 
 #[cfg(test)]
@@ -304,6 +348,79 @@ mod tests {
         // 其余字段保持合法，按钮可提交
         click(&mut rt, "join-submit");
         assert!(rt.state.joining);
+    }
+
+    #[test]
+    fn ui_join_shows_version_and_manual_update_button() {
+        let rt = runtime(UiState::default());
+        for key in ["join-version-row", "join-version", "join-update"] {
+            assert!(has_key(&rt, key), "加入页缺少更新元素 {key}");
+        }
+        assert!(!has_key(&rt, "join-update-status"), "未操作时不显示更新状态");
+        let tree = a11y_text(&rt);
+        assert!(tree.contains(crate::update::CLIENT_VERSION), "应显示当前版本号: {tree}");
+        assert!(tree.contains("一键更新"), "应显示手动更新按钮: {tree}");
+        let update = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("join-update"))
+            .expect("join-update");
+        assert!(!update.disabled, "空闲时更新按钮应可用");
+        assert_eq!(update.label.as_deref(), Some("一键更新"));
+    }
+
+    #[test]
+    fn ui_join_update_busy_disables_join_and_update_with_status() {
+        use crate::update::UpdateStatus;
+        let mut state = UiState::default();
+        state.update = UpdateStatus::Checking;
+        let rt = runtime(state);
+        let update = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("join-update"))
+            .expect("join-update");
+        assert!(update.disabled, "检查更新期间禁用更新按钮");
+        assert_eq!(update.label.as_deref(), Some("检查中…"));
+        let submit = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("join-submit"))
+            .expect("join-submit");
+        assert!(submit.disabled, "更新期间禁用加入按钮");
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("正在检查更新…"), "缺少更新状态提示: {tree}");
+
+        let mut state = UiState::default();
+        state.update = UpdateStatus::Failed("网络不可用".into());
+        let rt = runtime(state);
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("更新失败：网络不可用"), "缺少失败提示: {tree}");
+        let update = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("join-update"))
+            .expect("join-update");
+        assert!(!update.disabled, "失败后可重试");
+    }
+
+    #[test]
+    fn ui_join_update_event_transitions() {
+        use crate::update::{UpdateEvent, UpdateStatus};
+        let mut s = UiState::default();
+        assert!(!s.apply_update_event(UpdateEvent::Downloading { latest: "0.2.0".into() }));
+        assert_eq!(s.update, UpdateStatus::Downloading { latest: "0.2.0".into() });
+        assert!(s.is_update_busy());
+        // 更新期间禁止启动加入
+        s.set_room("开黑一队");
+        s.set_nickname("小明");
+        s.submit_and_start();
+        assert!(s.session.is_none(), "更新期间不得启动会话");
+        assert!(!s.apply_update_event(UpdateEvent::UpToDate { latest: "0.1.0".into() }));
+        assert_eq!(s.update, UpdateStatus::UpToDate { latest: "0.1.0".into() });
+        assert!(!s.is_update_busy());
+        assert!(s.apply_update_event(UpdateEvent::Restarting { latest: "0.2.0".into() }));
+        assert_eq!(s.update, UpdateStatus::Restarting { latest: "0.2.0".into() });
     }
 
     #[test]

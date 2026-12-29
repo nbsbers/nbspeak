@@ -19,3 +19,5 @@ pub mod session {
 }
 
 pub mod ui;
+
+pub mod update;

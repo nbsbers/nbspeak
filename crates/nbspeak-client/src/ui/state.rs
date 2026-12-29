@@ -11,6 +11,7 @@ use rune::{AppHandle, TextEdit};
 use crate::session::runner::{SessionEvent, SessionHandle};
 use crate::session::snapshot::{ConnectionState, Member, RoomSnapshot};
 use crate::ui::close_flow::CloseFlow;
+use crate::update::{self, UpdateEvent, UpdateStatus};
 
 /// token 服务地址开发默认值。
 pub const DEFAULT_TOKEN_URL: &str = "http://127.0.0.1:8787";
@@ -199,6 +200,8 @@ pub struct UiState {
     pub app_handle: Option<AppHandle<UiState>>,
     /// 关闭窗口时的延迟关闭状态机。
     pub close_flow: CloseFlow,
+    /// 手动一键更新状态（不自动检查）。
+    pub update: UpdateStatus,
 }
 
 impl Default for UiState {
@@ -219,6 +222,7 @@ impl Default for UiState {
             session: None,
             app_handle: None,
             close_flow: CloseFlow::default(),
+            update: UpdateStatus::default(),
         }
     }
 }
@@ -481,9 +485,56 @@ impl UiState {
         self.close_flow.is_closing()
     }
 
+    // ---------- 手动一键更新 ----------
+
+    /// 是否正在检查/下载/重启（期间禁用加入与重复更新）。
+    pub fn is_update_busy(&self) -> bool {
+        self.update.is_busy()
+    }
+
+    /// 应用更新线程事件；返回 true 表示应关闭窗口以应用更新。
+    pub fn apply_update_event(&mut self, event: UpdateEvent) -> bool {
+        match event {
+            UpdateEvent::UpToDate { latest } => {
+                self.update = UpdateStatus::UpToDate { latest };
+                false
+            }
+            UpdateEvent::Downloading { latest } => {
+                self.update = UpdateStatus::Downloading { latest };
+                false
+            }
+            UpdateEvent::Restarting { latest } => {
+                self.update = UpdateStatus::Restarting { latest };
+                true
+            }
+            UpdateEvent::Failed(message) => {
+                self.update = UpdateStatus::Failed(message);
+                false
+            }
+        }
+    }
+
+    /// 手动触发“一键更新”：仅加入页空闲时可触发，有新版本则下载并重启应用。
+    pub fn start_update(&mut self) {
+        if self.update.is_busy()
+            || self.joining
+            || self.is_closing()
+            || self.page != Page::Join
+            || self.session.is_some()
+        {
+            return;
+        }
+        let Some(app) = self.app_handle.clone() else {
+            self.update = UpdateStatus::Failed("界面尚未就绪，无法更新".to_string());
+            return;
+        };
+        self.update = UpdateStatus::Checking;
+        update::spawn_check_and_update(app);
+    }
+
     /// 提交加入并启动会话：校验通过 → 进入加入中 → 启动会话线程与事件桥接。
     pub fn submit_and_start(&mut self) {
-        if self.close_flow.is_closing() {
+        if self.close_flow.is_closing() || self.update.is_busy() {
             return;
         }
         let Some(request) = self.submit() else {
