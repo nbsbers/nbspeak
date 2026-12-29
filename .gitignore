@@ -1,0 +1,18 @@
+# 构建产物
+/target/
+
+# 本地开发用媒体服务二进制（由 scripts/fetch-livekit-server.ps1 下载）
+/tools/
+
+# GigaEdge 第三方运行资源（由 scripts/fetch-gigaedge.ps1 下载并校验；
+# 仅 README.md 与 checksums.sha256 入库，二进制不入库）
+/crates/nbspeak-client/resources/gigaedge/bin/
+/crates/nbspeak-client/resources/gigaedge/lib/
+/crates/nbspeak-client/resources/gigaedge/include/
+/crates/nbspeak-client/resources/gigaedge/models/
+/crates/nbspeak-client/resources/gigaedge/LICENSE.txt
+
+# 本地临时文件
+*.log
+.DS_Store
+Thumbs.db

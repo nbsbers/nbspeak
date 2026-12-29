@@ -1,0 +1,172 @@
+name: Release
+
+# 发版流程（仅 main 分支，手动 bump 版本号）：
+#   1. pwsh -File scripts/bump-version.ps1 -Version 0.2.0
+#   2. git add Cargo.toml Cargo.lock && git commit -m "chore(release): v0.2.0"
+#   3. git tag v0.2.0 && git push origin main --tags
+# 推送 v* tag 后：校验版本一致 → 构建客户端/服务端产物 → 创建 GitHub Release 并上传附件
+# → （可选）若仓库 Variables 设置 DEPLOY_ENABLED=true 且配置了 SSH_* secrets，则部署服务端。
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    name: 校验 tag 与 Cargo.toml 版本一致
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ver
+        name: 对比版本
+        run: |
+          set -euo pipefail
+          VER=$(grep -m1 -E '^version = "' Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')
+          TAG="${GITHUB_REF_NAME#v}"
+          echo "Cargo.toml=$VER tag=$TAG"
+          if [ "$VER" != "$TAG" ]; then
+            echo "::error::tag $GITHUB_REF_NAME 与 Cargo.toml 版本 $VER 不一致：请先运行 scripts/bump-version.ps1 并提交"
+            exit 1
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+  client-windows:
+    name: 构建客户端（Windows x64）
+    needs: verify-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 安装 Rust 工具链（按 rust-toolchain.toml）
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 下载 GigaEdge 资源（含 SHA256 校验）
+        shell: pwsh
+        run: ./scripts/fetch-gigaedge.ps1
+
+      - name: 构建客户端（release）
+        run: cargo build --release -p nbspeak-client
+
+      - name: 打包发布目录
+        shell: pwsh
+        run: |
+          $v = "${{ needs.verify-version.outputs.version }}"
+          $stage = "dist/nbspeak-client-v$v-windows-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          $rel = "target/release"
+          Copy-Item "$rel/nbspeak-client.exe" $stage
+          Copy-Item "$rel/gigaedge_shim.dll" $stage
+          foreach ($dll in "giga-edge-enhance.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll", "fmt.dll") {
+            Copy-Item "$rel/$dll" $stage
+          }
+          Copy-Item -Recurse "$rel/models" $stage
+          Copy-Item "crates/nbspeak-client/resources/gigaedge/LICENSE.txt" $stage
+          Copy-Item "README.md" $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/nbspeak-client-v$v-windows-x64.zip" -Force
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nbspeak-client-windows-x64
+          path: dist/nbspeak-client-v*-windows-x64.zip
+          if-no-files-found: error
+
+  server-linux:
+    name: 构建服务端（Linux x86_64）
+    needs: verify-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链（按 rust-toolchain.toml）
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 运行服务端测试
+        run: cargo test -p nbspeak-server
+
+      - name: 构建服务端（release）
+        run: cargo build --release -p nbspeak-server
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          V="${{ needs.verify-version.outputs.version }}"
+          STAGE="dist/nbspeak-server-v${V}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/nbspeak-server "$STAGE/"
+          cp deploy/nbspeak-server.service "$STAGE/"
+          tar -C "$STAGE" -czf "dist/nbspeak-server-v${V}-linux-x86_64.tar.gz" .
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nbspeak-server-linux-x86_64
+          path: dist/nbspeak-server-v*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: 创建 GitHub Release
+    needs: [verify-version, client-windows, server-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ls -la dist
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "nbspeak $GITHUB_REF_NAME" \
+            --generate-notes
+
+  deploy-server:
+    name: 部署服务端（可选，需 DEPLOY_ENABLED=true）
+    needs: publish
+    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nbspeak-server-linux-x86_64
+          path: dist
+
+      - name: 通过 SSH 部署
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts
+          TARBALL=$(ls dist/nbspeak-server-v*-linux-x86_64.tar.gz | head -n1)
+          scp -P "$SSH_PORT" -i ~/.ssh/deploy_key "$TARBALL" "$SSH_USER@$SSH_HOST:/tmp/nbspeak-server.tar.gz"
+          ssh -p "$SSH_PORT" -i ~/.ssh/deploy_key "$SSH_USER@$SSH_HOST" 'sudo -n /usr/local/bin/nbspeak-deploy /tmp/nbspeak-server.tar.gz'
