@@ -1,0 +1,18 @@
+[Unit]
+Description=nbspeak token server
+Wants=network-online.target livekit.service
+After=network-online.target livekit.service
+
+[Container]
+Image=localhost/nbspeak-server:latest
+ContainerName=nbspeak-server
+Network=host
+EnvironmentFile=/etc/nbspeak/server.env
+
+[Service]
+Restart=always
+RestartSec=2
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

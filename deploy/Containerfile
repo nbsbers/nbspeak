@@ -1,0 +1,4 @@
+FROM ubuntu:24.04
+COPY nbspeak-server /usr/local/bin/nbspeak-server
+EXPOSE 8787
+ENTRYPOINT ["/usr/local/bin/nbspeak-server"]

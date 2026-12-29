@@ -1,20 +1,6 @@
-<#
-.SYNOPSIS
-  下载 GigaEdge Enhance v1.0.0 分发包与 quality48 模型，校验 SHA256 后落位到
-  crates/nbspeak-client/resources/gigaedge/。
-
-.DESCRIPTION
-  第三方二进制不入库（见 .gitignore）：本地开发、CI 与发布构建都先运行本脚本。
-  校验值为官方值，与 crates/nbspeak-client/resources/gigaedge/README.md 记录一致。
-
-.PARAMETER HfBase
-  模型下载基地址。默认 HuggingFace 官方；国内网络可传
-  https://hf-mirror.com/ai-sage/GigaEdge-Enhance/resolve/main
-
-.EXAMPLE
-  pwsh -File scripts/fetch-gigaedge.ps1
-  pwsh -File scripts/fetch-gigaedge.ps1 -HfBase https://hf-mirror.com/ai-sage/GigaEdge-Enhance/resolve/main
-#>
+# 下载 GigaEdge Enhance v1.0.0 分发包与 quality48 模型（SHA256 校验）到
+# crates/nbspeak-client/resources/gigaedge/。
+# 国内网络：-HfBase https://hf-mirror.com/ai-sage/GigaEdge-Enhance/resolve/main
 param(
     [string]$HfBase = "https://huggingface.co/ai-sage/GigaEdge-Enhance/resolve/main",
     [string]$Root = (Join-Path $PSScriptRoot "..")
@@ -43,17 +29,14 @@ function Get-PinnedFile {
     Write-Host "下载并校验通过: $(Split-Path $Dest -Leaf)"
 }
 
-$zipUrl = "https://github.com/salute-developers/giga-edge-enhance/releases/download/v1.0.0/gigaedge-enhance-windows-x64-onnx-v1.0.0.zip"
 $zip = Join-Path $work "gigaedge-enhance-windows-x64-onnx-v1.0.0.zip"
-Get-PinnedFile $zipUrl $zip "a2159f2a40abea8a28d9a7a526c902bfecf4488f999186801b3af67c7ed59cc1"
+Get-PinnedFile "https://github.com/salute-developers/giga-edge-enhance/releases/download/v1.0.0/gigaedge-enhance-windows-x64-onnx-v1.0.0.zip" $zip "a2159f2a40abea8a28d9a7a526c902bfecf4488f999186801b3af67c7ed59cc1"
 
-# quality48 模型（与 config.yaml 相邻的 model.onnx）
 $modelDir = Join-Path $res "models/quality48/onnx"
 New-Item -ItemType Directory -Force $modelDir | Out-Null
 Get-PinnedFile "$HfBase/quality48/onnx/config.yaml" (Join-Path $modelDir "config.yaml") "6f8fb18bd7b868d8079265c0c061778a0f5bdc55d942ae30c1c369aeaacb5309"
 Get-PinnedFile "$HfBase/quality48/onnx/model.onnx" (Join-Path $modelDir "model.onnx") "ff227f44600ca71fb54b4902c5ebe698ce812a110c2d4b400f96d959a69dde85"
 
-# 解包并落位（与原分发包布局一致）
 $unpacked = Join-Path $work "unpacked"
 if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
 Expand-Archive $zip -DestinationPath $unpacked -Force
@@ -69,7 +52,6 @@ New-Item -ItemType Directory -Force "$res/bin" | Out-Null
 Copy-Item "$unpacked/bin/*.dll" "$res/bin/"
 Copy-Item "$unpacked/share/licenses/enhance/LICENSE.txt" "$res/LICENSE.txt" -Force
 
-# 逐个对照 checksums.sha256
 $fail = 0
 $total = 0
 foreach ($line in (Get-Content "$res/checksums.sha256")) {

@@ -1,0 +1,3 @@
+# LiveKit Windows 构建要求：静态链接 CRT
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

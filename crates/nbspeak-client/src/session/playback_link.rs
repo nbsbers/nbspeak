@@ -1,0 +1,426 @@
+//! 远端音频播放链路：按轨道 SID 订阅 NativeAudioStream，写入有界混音器，单输出设备播放。
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use futures_util::StreamExt;
+use livekit::prelude::{RemoteTrack, Room, TrackSource};
+use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use livekit::webrtc::prelude::RtcAudioTrack;
+
+use crate::audio::playback::{Mixer, OutputPlayer};
+use crate::session::notices::WARN_OUTPUT_UNAVAILABLE;
+use crate::session::runner::SessionEvent;
+
+/// 远端音频帧源（真实实现 = LiveKit NativeAudioStream；测试用桩）。
+pub trait FrameSource: Send + 'static {
+    fn next_frame(&mut self) -> Pin<Box<dyn Future<Output = Option<Vec<i16>>> + Send + '_>>;
+}
+
+impl<T: FrameSource + ?Sized> FrameSource for Box<T> {
+    fn next_frame(&mut self) -> Pin<Box<dyn Future<Output = Option<Vec<i16>>> + Send + '_>> {
+        (**self).next_frame()
+    }
+}
+
+struct NativeStreamSource {
+    stream: NativeAudioStream,
+}
+
+impl FrameSource for NativeStreamSource {
+    fn next_frame(&mut self) -> Pin<Box<dyn Future<Output = Option<Vec<i16>>> + Send + '_>> {
+        Box::pin(async move {
+            self.stream
+                .next()
+                .await
+                .map(|frame| frame.data.into_owned())
+        })
+    }
+}
+
+struct TrackTask {
+    identity: String,
+    handle: tokio::task::AbortHandle,
+}
+
+fn lock_mixer(mixer: &Mutex<Mixer<String>>) -> MutexGuard<'_, Mixer<String>> {
+    mixer.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 会话的播放链路：混音器 + 输出设备 + 每个远端轨道的读取任务。
+pub struct PlaybackLink {
+    mixer: Arc<Mutex<Mixer<String>>>,
+    player: Option<OutputPlayer<String>>,
+    tasks: HashMap<String, TrackTask>,
+}
+
+impl PlaybackLink {
+    /// `player` 为 None 时只混音不播放（输出设备不可用，调用方已转为警告）。
+    pub fn new(
+        mixer: Arc<Mutex<Mixer<String>>>,
+        player: Option<OutputPlayer<String>>,
+    ) -> PlaybackLink {
+        PlaybackLink {
+            mixer,
+            player,
+            tasks: HashMap::new(),
+        }
+    }
+
+    pub fn mixer(&self) -> &Arc<Mutex<Mixer<String>>> {
+        &self.mixer
+    }
+
+    pub fn has_output(&self) -> bool {
+        self.player.is_some()
+    }
+
+    /// 混音器当前源数量。
+    pub fn source_count(&self) -> usize {
+        lock_mixer(&self.mixer).source_count()
+    }
+
+    /// 活跃读取任务数量。
+    pub fn active_task_count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub fn has_track(&self, sid: &str) -> bool {
+        self.tasks.contains_key(sid)
+    }
+
+    pub fn buffered(&self, sid: &str) -> Option<usize> {
+        lock_mixer(&self.mixer).buffered(&sid.to_string())
+    }
+
+    pub fn total_buffered(&self) -> usize {
+        lock_mixer(&self.mixer).total_buffered()
+    }
+
+    /// 订阅一路远端音频（按 SID 去重）；返回是否新建了源。
+    pub fn subscribe_reader(
+        &mut self,
+        sid: impl Into<String>,
+        identity: impl Into<String>,
+        mut reader: impl FrameSource,
+    ) -> bool {
+        let sid = sid.into();
+        if self.tasks.contains_key(&sid) {
+            return false;
+        }
+        if !lock_mixer(&self.mixer).add_source(sid.clone()) {
+            return false;
+        }
+        let mixer = Arc::clone(&self.mixer);
+        let key = sid.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(samples) = reader.next_frame().await {
+                if samples.is_empty() {
+                    continue;
+                }
+                let normalized: Vec<f32> =
+                    samples.iter().map(|s| *s as f32 / 32_768.0).collect();
+                lock_mixer(&mixer).push(&key, &normalized);
+            }
+        });
+        self.tasks.insert(
+            sid,
+            TrackTask {
+                identity: identity.into(),
+                handle: handle.abort_handle(),
+            },
+        );
+        true
+    }
+
+    /// 订阅一条已订阅的远端音频轨道（NativeAudioStream，48 kHz 单声道）。
+    pub fn subscribe_audio_track(
+        &mut self,
+        sid: impl Into<String>,
+        identity: impl Into<String>,
+        rtc_track: RtcAudioTrack,
+    ) -> bool {
+        let stream = NativeAudioStream::new(rtc_track, 48_000, 1);
+        self.subscribe_reader(sid, identity, NativeStreamSource { stream })
+    }
+
+    /// 退订：中止读取任务并移除混音源。
+    pub fn unsubscribe(&mut self, sid: &str) -> bool {
+        let had_task = self
+            .tasks
+            .remove(sid)
+            .map(|task| task.handle.abort())
+            .is_some();
+        let had_source = lock_mixer(&self.mixer).remove_source(&sid.to_string());
+        had_task || had_source
+    }
+
+    /// 远端成员离开：中止并移除其全部音频源。
+    pub fn on_participant_left(&mut self, identity: &str) {
+        let sids: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.identity == identity)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in sids {
+            self.unsubscribe(&sid);
+        }
+    }
+
+    fn drop_stale(&mut self, wanted: &HashSet<String>) {
+        let stale: Vec<String> = self
+            .tasks
+            .keys()
+            .filter(|sid| !wanted.contains(*sid))
+            .cloned()
+            .collect();
+        for sid in stale {
+            self.unsubscribe(&sid);
+        }
+    }
+
+    /// 对账：保留仍在列表中的源（不重复创建），移除过期源，补建缺失源。
+    pub fn reconcile(&mut self, current: Vec<(String, String, Box<dyn FrameSource>)>) {
+        let wanted: HashSet<String> = current.iter().map(|(sid, _, _)| sid.clone()).collect();
+        self.drop_stale(&wanted);
+        for (sid, identity, reader) in current {
+            self.subscribe_reader(sid, identity, reader);
+        }
+    }
+
+    /// 从房间读取已订阅的远端麦克风轨道并对账（加入与重连后调用）。
+    pub fn reconcile_from_room(&mut self, room: &Room) {
+        let mut wanted = HashSet::new();
+        let mut tracks: Vec<(String, String, RtcAudioTrack)> = Vec::new();
+        for participant in room.remote_participants().into_values() {
+            let identity = participant.identity().as_str().to_string();
+            for publication in participant.track_publications().into_values() {
+                if publication.source() != TrackSource::Microphone {
+                    continue;
+                }
+                if let Some(RemoteTrack::Audio(audio)) = publication.track() {
+                    let sid = publication.sid().to_string();
+                    wanted.insert(sid.clone());
+                    tracks.push((sid, identity.clone(), audio.rtc_track()));
+                }
+            }
+        }
+        self.drop_stale(&wanted);
+        for (sid, identity, rtc_track) in tracks {
+            self.subscribe_audio_track(sid, identity, rtc_track);
+        }
+    }
+
+    /// 轮询输出设备运行期错误：以警告事件通知，不结束会话。
+    pub fn poll_errors(&mut self, events: &std_mpsc::Sender<SessionEvent>) -> bool {
+        let mut warned = false;
+        if let Some(player) = &mut self.player {
+            while let Some(err) = player.try_recv_error() {
+                let _ = events.send(SessionEvent::Warning(format!(
+                    "{WARN_OUTPUT_UNAVAILABLE}（{err}）"
+                )));
+                warned = true;
+            }
+        }
+        warned
+    }
+
+    /// 离开/断开：中止读取任务 → 暂停并 Drop 输出流 → 清空混音器。
+    pub fn shutdown(&mut self) {
+        for (_, task) in self.tasks.drain() {
+            task.handle.abort();
+        }
+        if let Some(mut player) = self.player.take() {
+            player.shutdown();
+        }
+        lock_mixer(&self.mixer).clear();
+    }
+}
+
+impl Drop for PlaybackLink {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    use crate::audio::playback::MIX_BUFFER_SAMPLES;
+
+    fn new_link() -> PlaybackLink {
+        PlaybackLink::new(Arc::new(Mutex::new(Mixer::new(MIX_BUFFER_SAMPLES))), None)
+    }
+
+    /// 只推一帧固定采样后结束。
+    struct OneShotSource(Option<Vec<i16>>);
+    impl FrameSource for OneShotSource {
+        fn next_frame(&mut self) -> Pin<Box<dyn Future<Output = Option<Vec<i16>>> + Send + '_>> {
+            Box::pin(async move { self.0.take() })
+        }
+    }
+
+    /// 无限源：每 2ms 推一帧，记录被拉取次数。
+    struct EndlessSource {
+        counter: Arc<AtomicU32>,
+    }
+    impl FrameSource for EndlessSource {
+        fn next_frame(&mut self) -> Pin<Box<dyn Future<Output = Option<Vec<i16>>> + Send + '_>> {
+            let counter = Arc::clone(&self.counter);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                Some(vec![1000i16; 16])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn playback_session_duplicate_subscribe_is_ignored() {
+        let mut link = new_link();
+        let first = link.subscribe_reader("TS1", "r1", OneShotSource(Some(vec![1000; 100])));
+        let second = link.subscribe_reader("TS1", "r1", OneShotSource(Some(vec![1000; 100]))); 
+        assert!(first);
+        assert!(!second, "重复订阅必须被忽略");
+        assert_eq!(link.source_count(), 1);
+        assert_eq!(link.active_task_count(), 1);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(link.buffered("TS1"), Some(100), "不得产生双份音频");
+        link.shutdown();
+    }
+
+    #[tokio::test]
+    async fn playback_session_samples_normalize_into_mixer() {
+        let mut link = new_link();
+        // 16384 / 32768 = 0.5
+        link.subscribe_reader("TS1", "r1", OneShotSource(Some(vec![16384; 100])));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut out = vec![0.0f32; 100];
+        lock_mixer(link.mixer()).mix_into(&mut out);
+        assert!(out.iter().all(|s| (*s - 0.5).abs() < 1e-6));
+    }
+
+    #[tokio::test]
+    async fn playback_session_unsubscribe_removes_source_and_ends_task() {
+        let mut link = new_link();
+        let counter = Arc::new(AtomicU32::new(0));
+        link.subscribe_reader("TS1", "r1", EndlessSource { counter: Arc::clone(&counter) });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let pulled = counter.load(Ordering::SeqCst);
+        assert!(pulled > 0);
+
+        assert!(link.unsubscribe("TS1"));
+        assert!(!link.unsubscribe("TS1"), "重复退订返回 false");
+        assert_eq!(link.source_count(), 0);
+        assert_eq!(link.active_task_count(), 0);
+
+        let after = counter.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(counter.load(Ordering::SeqCst), after, "退订后读取任务应已中止");
+    }
+
+    #[tokio::test]
+    async fn playback_session_participant_leave_removes_all_sources() {
+        let mut link = new_link();
+        let counter = Arc::new(AtomicU32::new(0));
+        link.subscribe_reader("TS1", "r1", EndlessSource { counter: Arc::clone(&counter) });
+        link.subscribe_reader("TS2", "r1", EndlessSource { counter: Arc::clone(&counter) });
+        link.subscribe_reader("TS3", "r2", EndlessSource { counter: Arc::clone(&counter) });
+        assert_eq!(link.source_count(), 3);
+
+        link.on_participant_left("r1");
+        assert_eq!(link.source_count(), 1);
+        assert!(!link.has_track("TS1"));
+        assert!(!link.has_track("TS2"));
+        assert!(link.has_track("TS3"));
+        link.shutdown();
+    }
+
+    #[tokio::test]
+    async fn playback_session_reconcile_keeps_existing_and_refreshes() {
+        let mut link = new_link();
+        let counter = Arc::new(AtomicU32::new(0));
+        link.subscribe_reader("TS1", "r1", EndlessSource { counter: Arc::clone(&counter) });
+
+        // 重连对账：TS1 仍在（不重复），新增 TS2
+        link.reconcile(vec![
+            (
+                "TS1".into(),
+                "r1".into(),
+                Box::new(EndlessSource { counter: Arc::clone(&counter) }) as Box<dyn FrameSource>,
+            ),
+            (
+                "TS2".into(),
+                "r2".into(),
+                Box::new(EndlessSource { counter: Arc::clone(&counter) }) as Box<dyn FrameSource>,
+            ),
+        ]);
+        assert_eq!(link.source_count(), 2, "对账后不重复");
+        assert_eq!(link.active_task_count(), 2);
+
+        // 再来一次相同对账：数量不变
+        link.reconcile(vec![
+            (
+                "TS1".into(),
+                "r1".into(),
+                Box::new(EndlessSource { counter: Arc::clone(&counter) }) as Box<dyn FrameSource>,
+            ),
+            (
+                "TS2".into(),
+                "r2".into(),
+                Box::new(EndlessSource { counter: Arc::clone(&counter) }) as Box<dyn FrameSource>,
+            ),
+        ]);
+        assert_eq!(link.source_count(), 2);
+
+        // TS1 消失：对账移除过期源
+        link.reconcile(vec![(
+            "TS2".into(),
+            "r2".into(),
+            Box::new(EndlessSource { counter: Arc::clone(&counter) }) as Box<dyn FrameSource>,
+        )]);
+        assert_eq!(link.source_count(), 1);
+        assert!(!link.has_track("TS1"));
+        assert!(link.has_track("TS2"));
+        link.shutdown();
+        assert_eq!(link.source_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn playback_session_reader_sequence_is_preserved() {
+        let mut link = new_link();
+        struct SeqSource(VecDeque<i16>);
+        impl FrameSource for SeqSource {
+            fn next_frame(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = Option<Vec<i16>>> + Send + '_>> {
+                Box::pin(async move {
+                    if self.0.is_empty() {
+                        None
+                    } else {
+                        let chunk: Vec<i16> = self.0.drain(..2).collect();
+                        Some(chunk)
+                    }
+                })
+            }
+        }
+        link.subscribe_reader("TS1", "r1", SeqSource(VecDeque::from([100, 200, 300, 400])));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(link.buffered("TS1"), Some(4));
+        let mut out = vec![0.0f32; 4];
+        lock_mixer(link.mixer()).mix_into(&mut out);
+        let expected: Vec<f32> = [100.0f32, 200.0, 300.0, 400.0]
+            .iter()
+            .map(|v| v / 32768.0)
+            .collect();
+        assert_eq!(out, expected);
+    }
+}

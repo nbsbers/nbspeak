@@ -1,14 +1,4 @@
-<#
-.SYNOPSIS
-  下载开发与集成测试用的官方媒体服务 livekit-server v1.14.1 到 tools/。
-
-.DESCRIPTION
-  固定版本 1.14.1（与 proposal.md 一致），校验 zip 与 exe 的 SHA256。
-  二进制不入库（见 .gitignore）。
-
-.EXAMPLE
-  pwsh -File scripts/fetch-livekit-server.ps1
-#>
+# 下载 livekit-server v1.14.1 到 tools/（zip 与 exe 均校验 SHA256）
 param(
     [string]$Version = "1.14.1",
     [string]$Root = (Join-Path $PSScriptRoot "..")
@@ -16,7 +6,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 if ($Version -ne "1.14.1") {
-    throw "仅固定验证并锁定 1.14.1 的哈希；升级版本时请同步更新本脚本中的校验值与 README"
+    throw "仅锁定 1.14.1 的哈希；升级版本时同步更新本脚本与 README"
 }
 $expectedZip = "e97e314cde8907ed0a99aebca43f569f9e1ddb0a04e995c37bd04c4acf202734"
 $expectedExe = "7a01a65b6bda14cc832a309998c41976a290364b2d55df5615b25af461b7a9b9"

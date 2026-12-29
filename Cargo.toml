@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/nbspeak-client", "crates/nbspeak-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+# rune 与 rune-kit 必须同源同 revision
+rune = { git = "https://github.com/anomalyco/rune", rev = "fbd2fa8c73c98b1a9f09ede28b907eb611edebab" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fbd2fa8c73c98b1a9f09ede28b907eb611edebab" }
+livekit = { version = "=0.15.0" }
+livekit-api = { version = "=0.12.3" }

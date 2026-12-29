@@ -1,0 +1,15 @@
+[package]
+name = "nbspeak-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rune = { workspace = true }
+rune-kit = { workspace = true }
+livekit = { workspace = true }
+cpal = "0.16"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }

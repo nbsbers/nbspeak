@@ -1,12 +1,5 @@
 name: Release
 
-# 发版流程（仅 main 分支，手动 bump 版本号）：
-#   1. pwsh -File scripts/bump-version.ps1 -Version 0.2.0
-#   2. git add Cargo.toml Cargo.lock && git commit -m "chore(release): v0.2.0"
-#   3. git tag v0.2.0 && git push origin main --tags
-# 推送 v* tag 后：校验版本一致 → 构建客户端/服务端产物 → 创建 GitHub Release 并上传附件
-# → （可选）若仓库 Variables 设置 DEPLOY_ENABLED=true 且配置了 SSH_* secrets，则部署服务端。
-
 on:
   push:
     tags: ["v*"]
@@ -64,22 +57,26 @@ jobs:
       - name: 构建客户端（release）
         run: cargo build --release -p nbspeak-client
 
-      - name: 打包发布目录
+      - name: 安装 rune CLI
+        shell: pwsh
+        run: |
+          cargo install --git https://github.com/anomalyco/rune --rev fbd2fa8c73c98b1a9f09ede28b907eb611edebab rune-cli --root target/rune-cli
+          "$PWD\target\rune-cli\bin" | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding utf8
+
+      - name: 打包（rune bundle）
         shell: pwsh
         run: |
           $v = "${{ needs.verify-version.outputs.version }}"
-          $stage = "dist/nbspeak-client-v$v-windows-x64"
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          $rel = "target/release"
-          Copy-Item "$rel/nbspeak-client.exe" $stage
-          Copy-Item "$rel/gigaedge_shim.dll" $stage
-          foreach ($dll in "giga-edge-enhance.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll", "fmt.dll") {
-            Copy-Item "$rel/$dll" $stage
-          }
-          Copy-Item -Recurse "$rel/models" $stage
-          Copy-Item "crates/nbspeak-client/resources/gigaedge/LICENSE.txt" $stage
-          Copy-Item "README.md" $stage
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/nbspeak-client-v$v-windows-x64.zip" -Force
+          New-Item -ItemType Directory -Force dist | Out-Null
+          rune bundle -p nbspeak-client --name nbspeak --id com.nbspeak.client --format win-dir,win-zip `
+            --resource "crates/nbspeak-client/resources/gigaedge/bin/giga-edge-enhance.dll:giga-edge-enhance.dll" `
+            --resource "crates/nbspeak-client/resources/gigaedge/bin/onnxruntime.dll:onnxruntime.dll" `
+            --resource "crates/nbspeak-client/resources/gigaedge/bin/onnxruntime_providers_shared.dll:onnxruntime_providers_shared.dll" `
+            --resource "crates/nbspeak-client/resources/gigaedge/bin/fmt.dll:fmt.dll" `
+            --resource "target/release/gigaedge_shim.dll:gigaedge_shim.dll" `
+            --resource "crates/nbspeak-client/resources/gigaedge/models:models" `
+            --resource "crates/nbspeak-client/resources/gigaedge/LICENSE.txt:LICENSE.txt"
+          Copy-Item "target/bundle/nbspeak-client-windows-x86_64.zip" "dist/nbspeak-client-v$v-windows-x64.zip"
           Get-ChildItem dist | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v4
@@ -89,7 +86,7 @@ jobs:
           if-no-files-found: error
 
   server-linux:
-    name: 构建服务端（Linux x86_64）
+    name: 构建服务端镜像（Linux x86_64）
     needs: verify-version
     runs-on: ubuntu-latest
     steps:
@@ -106,32 +103,34 @@ jobs:
       - name: 构建服务端（release）
         run: cargo build --release -p nbspeak-server
 
-      - name: 打包
+      - name: 构建镜像并导出 tar
         run: |
           set -euo pipefail
+          command -v podman >/dev/null || (sudo apt-get update && sudo apt-get install -y podman)
           V="${{ needs.verify-version.outputs.version }}"
-          STAGE="dist/nbspeak-server-v${V}-linux-x86_64"
-          mkdir -p "$STAGE"
+          STAGE="dist/nbspeak-server-image"
+          mkdir -p "$STAGE" dist
           cp target/release/nbspeak-server "$STAGE/"
-          cp deploy/nbspeak-server.service "$STAGE/"
-          tar -C "$STAGE" -czf "dist/nbspeak-server-v${V}-linux-x86_64.tar.gz" .
+          cp deploy/Containerfile "$STAGE/Containerfile"
+          podman build -t localhost/nbspeak-server:latest "$STAGE"
+          podman save -o "dist/nbspeak-server-v${V}-linux-x86_64.tar" localhost/nbspeak-server:latest
           ls -la dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: nbspeak-server-linux-x86_64
-          path: dist/nbspeak-server-v*-linux-x86_64.tar.gz
+          name: nbspeak-server-image
+          path: dist/nbspeak-server-v*-linux-x86_64.tar
           if-no-files-found: error
 
   publish:
-    name: 创建 GitHub Release
-    needs: [verify-version, client-windows, server-linux]
+    name: 创建 GitHub Release（客户端）
+    needs: [verify-version, client-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: nbspeak-client-windows-x64
           path: dist
-          merge-multiple: true
 
       - name: 发布
         env:
@@ -139,20 +138,20 @@ jobs:
         run: |
           set -euo pipefail
           ls -la dist
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$GITHUB_REF_NAME" dist/nbspeak-client-v*-windows-x64.zip \
             --repo "$GITHUB_REPOSITORY" \
             --title "nbspeak $GITHUB_REF_NAME" \
             --generate-notes
 
   deploy-server:
-    name: 部署服务端（可选，需 DEPLOY_ENABLED=true）
-    needs: publish
+    name: 部署服务端镜像（可选，需 DEPLOY_ENABLED=true）
+    needs: [publish, server-linux]
     if: ${{ vars.DEPLOY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: nbspeak-server-linux-x86_64
+          name: nbspeak-server-image
           path: dist
 
       - name: 通过 SSH 部署
@@ -167,6 +166,6 @@ jobs:
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts
-          TARBALL=$(ls dist/nbspeak-server-v*-linux-x86_64.tar.gz | head -n1)
-          scp -P "$SSH_PORT" -i ~/.ssh/deploy_key "$TARBALL" "$SSH_USER@$SSH_HOST:/tmp/nbspeak-server.tar.gz"
-          ssh -p "$SSH_PORT" -i ~/.ssh/deploy_key "$SSH_USER@$SSH_HOST" 'sudo -n /usr/local/bin/nbspeak-deploy /tmp/nbspeak-server.tar.gz'
+          TARBALL=$(ls dist/nbspeak-server-v*-linux-x86_64.tar | head -n1)
+          scp -P "$SSH_PORT" -i ~/.ssh/deploy_key "$TARBALL" "$SSH_USER@$SSH_HOST:/tmp/nbspeak-server.tar"
+          ssh -p "$SSH_PORT" -i ~/.ssh/deploy_key "$SSH_USER@$SSH_HOST" '/usr/local/bin/nbspeak-deploy /tmp/nbspeak-server.tar'
