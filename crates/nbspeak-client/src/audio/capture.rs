@@ -275,8 +275,8 @@ mod tests {
 
     #[test]
     fn mic_worker_real_microphone_smoke() {
-        if std::env::var_os("NBSPEAK_SKIP_REAL_AUDIO_TESTS").is_some() {
-            println!("跳过真实麦克风冒烟测试（NBSPEAK_SKIP_REAL_AUDIO_TESTS）");
+        if std::env::var_os("NBSPEAK_SKIP_HEAVY_TESTS").is_some() {
+            println!("跳过真实麦克风冒烟测试（NBSPEAK_SKIP_HEAVY_TESTS）");
             return;
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(CAPTURE_CHANNEL_CAPACITY);

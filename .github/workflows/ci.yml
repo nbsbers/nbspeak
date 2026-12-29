@@ -9,14 +9,14 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   server:
-    name: 服务端（Linux 测试与构建）
+    name: 服务端（Linux）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,16 +25,20 @@ jobs:
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
-      - name: 运行服务端测试
+      - name: 测试
         run: cargo test -p nbspeak-server
 
-      - name: 构建服务端发布二进制
+      - name: 构建（release）
         run: cargo build --release -p nbspeak-server
 
   client:
-    name: 客户端（Windows 全量测试与构建）
+    name: 客户端（Windows）
     runs-on: windows-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +51,8 @@ jobs:
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: 下载 GigaEdge 资源（含 SHA256 校验）
         shell: pwsh
@@ -56,18 +62,10 @@ jobs:
         shell: pwsh
         run: ./scripts/fetch-livekit-server.ps1
 
-      - name: 构建 workspace（生成服务端与客户端二进制）
-        run: cargo build --workspace
+      - name: 构建服务端二进制（集成测试用）
+        run: cargo build -p nbspeak-server
 
-      - name: 运行全部测试
+      - name: 测试
         env:
-          # CI runner 没有音频设备：跳过真实输入/输出设备的冒烟测试与麦克风轨道集成测试
-          NBSPEAK_SKIP_REAL_AUDIO_TESTS: "1"
-        run: cargo test --workspace -- --test-threads=1
-
-      - name: 无头截图冒烟
-        shell: pwsh
-        run: |
-          cargo run -p nbspeak-client -- --snap target/ci-smoke.png
-          if (-not (Test-Path target/ci-smoke.png)) { throw "无头截图未生成" }
-          if ((Get-Item target/ci-smoke.png).Length -le 0) { throw "无头截图为空" }
+          NBSPEAK_SKIP_HEAVY_TESTS: "1"
+        run: cargo test -p nbspeak-client

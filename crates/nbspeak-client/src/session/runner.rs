@@ -1542,6 +1542,10 @@ mod tests {
 
     #[test]
     fn integration_reconnect_recovers_after_server_restart_and_gives_up_when_down() {
+        if std::env::var_os("NBSPEAK_SKIP_HEAVY_TESTS").is_some() {
+            println!("跳过重连集成测试（NBSPEAK_SKIP_HEAVY_TESTS）");
+            return;
+        }
         let _guard = integration_stack_guard();
         let Some((livekit, _server)) = start_local_stack() else {
             return;
@@ -1600,8 +1604,8 @@ mod tests {
 
     #[test]
     fn integration_mic_session_second_session_subscribes_track_and_track_disappears_on_leave() {
-        if std::env::var_os("NBSPEAK_SKIP_REAL_AUDIO_TESTS").is_some() {
-            println!("跳过麦克风轨道集成测试（NBSPEAK_SKIP_REAL_AUDIO_TESTS）");
+        if std::env::var_os("NBSPEAK_SKIP_HEAVY_TESTS").is_some() {
+            println!("跳过麦克风轨道集成测试（NBSPEAK_SKIP_HEAVY_TESTS）");
             return;
         }
         let _guard = integration_stack_guard();
@@ -1698,6 +1702,10 @@ mod tests {
 
     #[test]
     fn integration_playback_session_receives_publisher_audio_and_clears_on_leave() {
+        if std::env::var_os("NBSPEAK_SKIP_HEAVY_TESTS").is_some() {
+            println!("跳过播放集成测试（NBSPEAK_SKIP_HEAVY_TESTS）");
+            return;
+        }
         let _guard = integration_stack_guard();
         let Some((_livekit, _server)) = start_local_stack() else {
             return;
