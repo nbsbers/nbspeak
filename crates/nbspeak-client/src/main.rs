@@ -13,12 +13,14 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use nbspeak_client::ui::{self, SCENES, UiState};
 
 fn main() {
+    // 一键更新助手进程（--apply-update）：等待旧进程退出、替换安装目录并重启新版本
+    nbspeak_client::update::handle_apply_update_if_asked();
+
     let args: Vec<String> = std::env::args().collect();
-    // 一键更新的助手进程：等待旧进程退出 → 覆盖安装目录 → 启动新版本
-    if args.get(1).map(String::as_str) == Some("--apply-update") {
-        std::process::exit(nbspeak_client::update::run_apply_update(&args[2..]));
+    if args.iter().any(|arg| arg == "--version") {
+        println!("{}", nbspeak_client::update::version_banner());
+        return;
     }
-    nbspeak_client::update::schedule_update_cleanup();
 
     // 链接冒烟模式：不开窗口，逐项验证原生依赖可加载后退出
     if args.iter().any(|arg| arg == "--selfcheck") {

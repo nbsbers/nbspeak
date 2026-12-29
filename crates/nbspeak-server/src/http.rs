@@ -3,12 +3,15 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::post;
+use axum::http::{StatusCode, header};
+use axum::response::Response;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
+use tower_http::services::ServeDir;
 
 use crate::config::{validate_livekit_url, Config};
 use crate::token::{issue_token, validate_join, JoinRequest};
@@ -19,11 +22,41 @@ struct AppState {
 }
 
 pub fn build_router(cfg: Config) -> Router {
+    let update_dir = cfg.update_dir.clone();
     Router::new()
         .route("/token", post(token_handler))
+        .route("/client/latest.json", get(latest_manifest_handler))
+        .nest_service("/client/artifacts", ServeDir::new(update_dir))
         .with_state(AppState {
             cfg: Arc::new(cfg),
         })
+}
+
+/// 客户端更新清单：直接读取发布目录中的签名 `latest.json`，不存在返回 404。
+async fn latest_manifest_handler(State(state): State<AppState>) -> Response {
+    match tokio::fs::read(state.cfg.update_dir.join("latest.json")).await {
+        Ok(bytes) => {
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+            resp
+        }
+        Err(_) => {
+            let mut resp = Response::new(Body::from(br#"{"error":"manifest not found"}"#.to_vec()));
+            *resp.status_mut() = StatusCode::NOT_FOUND;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+            resp
+        }
+    }
 }
 
 /// 启动日志（唯一打印的一行，不含 api_key/api_secret）。
@@ -91,6 +124,7 @@ mod tests {
             api_key: "test-key".to_string(),
             api_secret: "test-secret-do-not-leak".to_string(),
             bind_addr: "127.0.0.1:0".parse().unwrap(),
+            update_dir: std::env::temp_dir().join("nbspeak-server-test-updates"),
         }
     }
 
@@ -175,6 +209,56 @@ mod tests {
             let (_status, text) = post_json(addr, body).await;
             assert!(!text.contains(&secret), "响应泄露 secret：{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn client_manifest_and_artifact_are_served_from_update_dir() {
+        let dir = std::env::temp_dir().join(format!("nbspeak-update-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("latest.json"), r#"{"ok":true}"#).unwrap();
+        std::fs::write(dir.join("a.bin"), b"abc").unwrap();
+        let mut cfg = test_cfg();
+        cfg.update_dir = dir.clone();
+        let addr = spawn_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .get(format!("http://{addr}/client/latest.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().await.unwrap(), r#"{"ok":true}"#);
+
+        let resp = client
+            .get(format!("http://{addr}/client/artifacts/a.bin"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), b"abc");
+
+        let resp = client
+            .get(format!("http://{addr}/client/artifacts/missing.bin"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn missing_manifest_returns_404() {
+        let mut cfg = test_cfg();
+        cfg.update_dir = std::env::temp_dir().join("nbspeak-server-test-no-such-dir");
+        let addr = spawn_server(cfg).await;
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/client/latest.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 404);
     }
 
     #[test]

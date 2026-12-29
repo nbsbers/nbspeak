@@ -1,11 +1,13 @@
 //! 环境变量配置加载与校验。
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 pub const DEFAULT_LIVEKIT_URL: &str = "ws://127.0.0.1:7880";
 pub const DEFAULT_API_KEY: &str = "devkey";
 pub const DEFAULT_API_SECRET: &str = "secret";
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
+pub const DEFAULT_UPDATE_DIR: &str = "/var/lib/nbspeak/releases";
 
 #[derive(Clone)]
 pub struct Config {
@@ -13,6 +15,7 @@ pub struct Config {
     pub api_key: String,
     pub api_secret: String,
     pub bind_addr: SocketAddr,
+    pub update_dir: PathBuf,
 }
 
 // secret 不随 Debug 输出泄露
@@ -23,6 +26,7 @@ impl std::fmt::Debug for Config {
             .field("api_key", &self.api_key)
             .field("api_secret", &"<redacted>")
             .field("bind_addr", &self.bind_addr)
+            .field("update_dir", &self.update_dir)
             .finish()
     }
 }
@@ -45,11 +49,17 @@ impl Config {
             Some(raw) => validate_bind_addr(&raw)?,
             None => DEFAULT_BIND_ADDR.parse().expect("默认 BIND_ADDR 必须合法"),
         };
+        let update_dir = lookup("UPDATE_DIR")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_UPDATE_DIR));
         Ok(Config {
             livekit_url,
             api_key,
             api_secret,
             bind_addr,
+            update_dir,
         })
     }
 }
@@ -97,6 +107,7 @@ mod tests {
         assert_eq!(cfg.api_key, "devkey");
         assert_eq!(cfg.api_secret, "secret");
         assert_eq!(cfg.bind_addr.to_string(), "127.0.0.1:8787");
+        assert_eq!(cfg.update_dir, PathBuf::from(DEFAULT_UPDATE_DIR));
     }
 
     #[test]

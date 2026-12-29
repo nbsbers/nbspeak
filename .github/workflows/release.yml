@@ -102,6 +102,19 @@ jobs:
           }
           "$PWD\target\rune-cli\bin" | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding utf8
 
+      - name: 缓存 rune-update 工具
+        uses: actions/cache@v6
+        with:
+          path: target/update-tools
+          key: update-tools-fbd2fa8c73c98b1a9f09ede28b907eb611edebab-windows
+
+      - name: 安装 rune-update 工具
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "target/update-tools/bin/rune-update-pack.exe")) {
+            cargo install --git https://github.com/anomalyco/rune --rev fbd2fa8c73c98b1a9f09ede28b907eb611edebab rune-update --features packaging,fast-diff --bin rune-update-pack --bin rune-update-sign --locked --root target/update-tools
+          }
+
       - name: 打包（rune bundle）
         shell: pwsh
         run: |
@@ -118,10 +131,68 @@ jobs:
           Copy-Item "target/bundle/nbspeak-client-windows-x86_64.zip" "dist/nbspeak-client-v$v-windows-x64.zip"
           Get-ChildItem dist | Select-Object Name, Length
 
+      - name: 生成更新包与签名清单
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:UPDATE_SIGNING_KEY) { throw "缺少 GitHub Secret: UPDATE_SIGNING_KEY" }
+          $v = "${{ needs.verify-version.outputs.version }}"
+          $base = "${{ vars.NBSPEAK_UPDATE_URL || vars.NBSPEAK_TOKEN_URL }}".TrimEnd('/')
+          if (-not $base) { throw "缺少仓库 Variable: NBSPEAK_UPDATE_URL / NBSPEAK_TOKEN_URL" }
+          $manifestBase = $base -replace '^http://','https://'
+          $payload = "nbspeak-client-v$v-x86_64.tar.zst"
+          $receipt = "dist/nbspeak-client-v$v.bundle.json"
+          $parts = $v.Split('.')
+          $sequence = [int64]$parts[0] * 1000000 + [int64]$parts[1] * 1000 + [int64]$parts[2]
+          $packArgs = @(
+            "--app-dir", "target/bundle/nbspeak-client-windows-x86_64",
+            "-o", "dist/$payload",
+            "--target", "x86_64-pc-windows-msvc",
+            "--target-key", "windows-x64-zst",
+            "--version", $v, "--build-version", $v,
+            "--app-id", "com.nbspeak.client", "--name", "nbspeak", "--executable", "nbspeak-client.exe",
+            "--receipt", $receipt
+          )
+          $prevPayload = $null
+          try {
+            $prev = Invoke-RestMethod -Uri "$base/client/latest.json" -TimeoutSec 20
+            $prevVersion = $prev.release.version
+            if ($prevVersion -and $prevVersion -ne $v) {
+              $prevName = "nbspeak-client-v$prevVersion-x86_64.tar.zst"
+              Invoke-WebRequest -Uri "$base/client/artifacts/$prevName" -OutFile "dist/prev.tar.zst" -TimeoutSec 120
+              $prevPayload = "dist/prev.tar.zst"
+            }
+          } catch {
+            Write-Host "无上一版本更新包，生成全量清单"
+          }
+          if ($prevPayload) { $packArgs += @("--from", $prevPayload, "--patch-dir", "dist") }
+          & "$PWD\target\update-tools\bin\rune-update-pack.exe" @packArgs
+          if ($LASTEXITCODE -ne 0) { throw "rune-update-pack 失败" }
+          $signArgs = @(
+            "manifest", "--app", "nbspeak-client", "--artifact", "desktop", "--channel", "stable",
+            "--version", $v, "--sequence", "$sequence",
+            "--target", "windows-x64-zst=dist/$payload@$manifestBase/client/artifacts/$payload",
+            "--key-env", "UPDATE_SIGNING_KEY", "--out", "dist/latest.json"
+          )
+          $patch = Get-ChildItem dist -Filter "*.rnpatch" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($prevPayload -and $patch) {
+            $prevSha = (Get-FileHash $prevPayload -Algorithm SHA256).Hash.ToLower()
+            $signArgs += @(
+              "--patch",
+              "windows-x64-zst:rnpatch-v1:$prevSha=dist/$($patch.Name)@$manifestBase/client/artifacts/$($patch.Name)"
+            )
+          }
+          & "$PWD\target\update-tools\bin\rune-update-sign.exe" @signArgs
+          if ($LASTEXITCODE -ne 0) { throw "rune-update-sign 失败" }
+          Remove-Item "dist/prev.tar.zst" -ErrorAction SilentlyContinue
+          Get-ChildItem dist | Select-Object Name, Length
+
       - uses: actions/upload-artifact@v7
         with:
           name: nbspeak-client-windows-x64
-          path: dist/nbspeak-client-v*-windows-x64.zip
+          path: dist/*
           if-no-files-found: error
 
   server:
@@ -172,13 +243,36 @@ jobs:
           name: nbspeak-client-windows-x64
           path: dist
 
-      - name: 发布
+      - name: 上传更新产物到服务器
+        if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts
+          target="$SSH_USER@$SSH_HOST"
+          ssh -p "$SSH_PORT" -i ~/.ssh/deploy_key "$target" 'mkdir -p /var/lib/nbspeak/releases'
+          shopt -s nullglob
+          artifacts=(dist/*.tar.zst dist/*.rnpatch)
+          scp -P "$SSH_PORT" -i ~/.ssh/deploy_key "${artifacts[@]}" "$target:/var/lib/nbspeak/releases/"
+          scp -P "$SSH_PORT" -i ~/.ssh/deploy_key dist/latest.json "$target:/var/lib/nbspeak/releases/.latest.json.tmp"
+          ssh -p "$SSH_PORT" -i ~/.ssh/deploy_key "$target" 'mv /var/lib/nbspeak/releases/.latest.json.tmp /var/lib/nbspeak/releases/latest.json'
+
+      - name: 创建 GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ls -la dist
-          gh release create "$GITHUB_REF_NAME" dist/nbspeak-client-v*-windows-x64.zip \
+          shopt -s nullglob
+          files=(dist/nbspeak-client-v*-windows-x64.zip dist/*.tar.zst dist/*.rnpatch dist/latest.json)
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "nbspeak-client ${{ needs.verify-version.outputs.version }}" \
             --generate-notes

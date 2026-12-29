@@ -1,32 +1,40 @@
-//! 客户端手动“一键更新”。
+//! 客户端手动“一键更新”（基于 Rune `rune-update`）。
 //!
-//! 流程：请求 GitHub Releases → 选出最新的 `client-vX.Y.Z` 发布包 →
-//! 若比当前版本新则下载 zip 并解压到临时目录 → 启动新版本程序作为更新助手，
-//! 等待当前进程退出后覆盖安装目录并重新启动客户端。
-//! 不自动轮询，只在用户点击“一键更新”时执行。
+//! 流程：请求自有服务器的签名清单 `client/latest.json` → 校验 Ed25519 签名与版本 →
+//! 通过 `rune-update` 的 Windows 后端下载（优先 delta，失败回退全量 `.tar.zst`）、
+//! 校验 SHA-256 并 staging → 启动 `--apply-update` 助手，等待当前进程退出后替换并重启。
+//! 不自动检查，只在用户点击“一键更新”时执行。
 
-use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use reqwest::header::{HeaderName, HeaderValue};
 use rune::AppHandle;
-use serde::Deserialize;
+use rune_update::apply::run_if_asked;
+use rune_update::config::UpdaterConfig;
+use rune_update::feed::StaticJsonFeed;
+use rune_update::machine::Target;
+use rune_update::platform::{Platform, PlatformBuilder};
+use rune_update::transport::{HttpRequest, HttpResponse, Transport, TransportError};
+use rune_update::trust::{SignatureMode, TrustPolicy};
 
-use crate::ui::state::UiState;
+use crate::ui::state::{UiState, default_token_url};
 
 /// 当前客户端版本（来自 `Cargo.toml`）。
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 仓库 Releases API；可用环境变量 `NBSPEAK_UPDATE_API_URL` 覆盖（测试/镜像用）。
-pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/nbsbers/nbspeak/releases?per_page=30";
+/// 更新清单与产物在自有服务器上的路径前缀。
+const UPDATE_APP: &str = "nbspeak-client";
+const UPDATE_ARTIFACT: &str = "desktop";
+const UPDATE_CHANNEL: &str = "stable";
+const UPDATE_TARGET: &str = "windows-x64-zst";
+const MANIFEST_PATH: &str = "/client/latest.json";
 
-const UPDATE_FLAG: &str = "--apply-update";
-const CLEANUP_ENV: &str = "NBSPEAK_UPDATE_CLEANUP";
+/// 更新清单签名公钥（Ed25519，32 字节十六进制）；对应私钥仅保存在 GitHub Secrets。
+const UPDATE_PUBLIC_KEY_HEX: &str =
+    "6221db7d29146db04b6189272d4ad8fdb0e92cce06d09d8b8971c710f9589832";
 
 // ---------- 状态 ----------
 
@@ -83,100 +91,55 @@ pub enum UpdateEvent {
     Failed(String),
 }
 
-// ---------- 版本与 Release 解析 ----------
+// ---------- 更新源配置 ----------
 
-/// `X.Y.Z` 版本号。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
+/// 更新服务基地址：运行时 `NBSPEAK_UPDATE_URL` > 编译期 `NBSPEAK_UPDATE_URL` >
+/// 内置 token 服务地址（`NBSPEAK_TOKEN_URL` / 开发默认值）。
+pub fn update_base_url() -> String {
+    let raw = std::env::var("NBSPEAK_UPDATE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            option_env!("NBSPEAK_UPDATE_URL")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(default_token_url);
+    raw.trim_end_matches('/').to_string()
 }
 
-impl fmt::Display for Version {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+/// 清单 URL。`rune-update` 只接受 `https://`（回环调试地址除外），因此当分发地址是
+/// `http://` 时，对 feed 使用 `https://` 同主机地址，由 [`HttpTransport`] 实际降级回 HTTP；
+/// 清单内容有 Ed25519 签名，完整性不依赖传输层。
+fn manifest_url_for_feed(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("http://") {
+        format!("https://{rest}{MANIFEST_PATH}")
+    } else {
+        format!("{base}{MANIFEST_PATH}")
     }
 }
 
-/// 解析 `X.Y.Z`（必须为三个非负整数）。
-pub fn parse_version(text: &str) -> Option<Version> {
-    let mut parts = text.split('.');
-    let major = parse_num(parts.next()?)?;
-    let minor = parse_num(parts.next()?)?;
-    let patch = parse_num(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
+fn insecure_authority(base: &str) -> Option<String> {
+    let rest = base.strip_prefix("http://")?.trim_end_matches('/');
+    let authority = rest.split('/').next().unwrap_or(rest);
+    (!authority.is_empty()).then(|| authority.to_string())
+}
+
+fn parse_public_key(hex: &str) -> Result<[u8; 32], String> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err("更新公钥长度错误".to_string());
     }
-    Some(Version { major, minor, patch })
-}
-
-fn parse_num(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    let mut out = [0u8; 32];
+    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16).ok_or("更新公钥格式错误")?;
+        let lo = (pair[1] as char).to_digit(16).ok_or("更新公钥格式错误")?;
+        out[i] = ((hi << 4) | lo) as u8;
     }
-    s.parse().ok()
-}
-
-/// 解析客户端 tag `client-vX.Y.Z`。
-pub fn parse_client_tag(tag: &str) -> Option<Version> {
-    parse_version(tag.strip_prefix("client-v")?)
-}
-
-/// GitHub Release 的资产。
-#[derive(Debug, Clone, Deserialize)]
-struct GhAsset {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    browser_download_url: String,
-}
-
-/// GitHub Release（只取需要的字段）。
-#[derive(Debug, Clone, Deserialize)]
-struct GhRelease {
-    #[serde(default)]
-    tag_name: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<GhAsset>,
-}
-
-/// 选出的客户端发布包。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ClientRelease {
-    version: Version,
-    url: String,
-}
-
-/// 从 Releases 列表里选出最新的客户端正式版（跳过 server tag、草稿、预发布）。
-fn pick_latest_client(releases: &[GhRelease]) -> Result<ClientRelease, String> {
-    let mut best: Option<ClientRelease> = None;
-    for rel in releases {
-        if rel.draft || rel.prerelease {
-            continue;
-        }
-        let Some(version) = parse_client_tag(&rel.tag_name) else {
-            continue;
-        };
-        let Some(asset) = rel.assets.iter().find(|a| {
-            a.name.starts_with("nbspeak-client-")
-                && a.name.ends_with("-windows-x64.zip")
-                && !a.browser_download_url.trim().is_empty()
-        }) else {
-            continue;
-        };
-        if best.as_ref().is_none_or(|b| version > b.version) {
-            best = Some(ClientRelease {
-                version,
-                url: asset.browser_download_url.trim().to_string(),
-            });
-        }
-    }
-    best.ok_or_else(|| "没有找到客户端发布版本".to_string())
+    Ok(out)
 }
 
 // ---------- 后台更新流程 ----------
@@ -202,335 +165,165 @@ fn post_event(app: &AppHandle<UiState>, event: UpdateEvent) {
     });
 }
 
-fn api_url() -> String {
-    std::env::var("NBSPEAK_UPDATE_API_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| GITHUB_RELEASES_API.to_string())
-}
-
-fn run_update(app: &AppHandle<UiState>) -> Result<(), String> {
-    let current = parse_version(CLIENT_VERSION)
-        .ok_or_else(|| format!("当前版本号无效：{CLIENT_VERSION}"))?;
-    let (dest, exe_name) = install_target()?;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("更新运行时初始化失败：{e}"))?;
-
-    let client = rt
-        .block_on(async {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .user_agent(format!("nbspeak-client/{CLIENT_VERSION}"))
-                .build()
-        })
-        .map_err(|e| format!("更新客户端初始化失败：{e}"))?;
-
-    let release = rt.block_on(async {
-        let url = api_url();
-        let resp = client
-            .get(&url)
-            .timeout(Duration::from_secs(20))
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "检查更新超时，请检查网络后重试".to_string()
-                } else {
-                    format!("无法连接更新服务：{e}")
-                }
-            })?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("更新服务返回错误（HTTP {}）", status.as_u16()));
-        }
-        let releases: Vec<GhRelease> = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析更新信息失败：{e}"))?;
-        pick_latest_client(&releases)
-    })?;
-
-    if release.version <= current {
-        post_event(
-            app,
-            UpdateEvent::UpToDate {
-                latest: release.version.to_string(),
-            },
-        );
-        return Ok(());
-    }
-
-    let latest = release.version.to_string();
-    post_event(app, UpdateEvent::Downloading { latest: latest.clone() });
-
-    let bytes = rt.block_on(async {
-        let resp = client
-            .get(&release.url)
-            .timeout(Duration::from_secs(600))
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "下载更新包超时，请稍后重试".to_string()
-                } else {
-                    format!("下载更新包失败：{e}")
-                }
-            })?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("下载更新包失败（HTTP {}）", status.as_u16()));
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("下载更新包失败：{e}"))?;
-        Ok::<_, String>(bytes.to_vec())
-    })?;
-
-    let tmp = std::env::temp_dir().join(format!("nbspeak-update-{}", std::process::id()));
-    if tmp.exists() {
-        let _ = fs::remove_dir_all(&tmp);
-    }
-    let staging = tmp.join("staging");
-    fs::create_dir_all(&staging).map_err(|e| format!("创建更新临时目录失败：{e}"))?;
-    let zip_path = tmp.join("nbspeak-client.zip");
-    fs::write(&zip_path, &bytes).map_err(|e| format!("保存更新包失败：{e}"))?;
-
-    let staged_root = extract_and_find_root(&zip_path, &staging, &exe_name)?;
-    let helper_exe = staged_root.join(&exe_name);
-    spawn_helper(&helper_exe, &staged_root, &dest)?;
-
-    post_event(app, UpdateEvent::Restarting { latest });
-    Ok(())
-}
-
-fn install_target() -> Result<(PathBuf, String), String> {
+fn install_target() -> Result<std::path::PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
-    let exe_name = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "无法读取程序文件名".to_string())?
-        .to_string();
     let dest = exe
         .parent()
         .ok_or_else(|| "无法定位程序所在目录".to_string())?
         .to_path_buf();
     let in_cargo_target = matches!(
-        (dest.file_name().and_then(|n| n.to_str()), dest.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())),
+        (
+            dest.file_name().and_then(|n| n.to_str()),
+            dest.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+        ),
         (Some("debug" | "release"), Some("target"))
     );
     if in_cargo_target {
         return Err("开发构建不支持一键更新，请使用发布包运行".to_string());
     }
-    Ok((dest, exe_name))
+    Ok(exe)
 }
 
-fn extract_and_find_root(
-    zip_path: &Path,
-    staging: &Path,
-    exe_name: &str,
-) -> Result<PathBuf, String> {
-    let file = File::open(zip_path).map_err(|e| format!("打开更新包失败：{e}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("更新包格式错误：{e}"))?;
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("读取更新包失败：{e}"))?;
-        let Some(rel) = entry.enclosed_name() else {
-            return Err("更新包包含非法路径".to_string());
-        };
-        let out = staging.join(rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&out).map_err(|e| format!("解压更新包失败：{e}"))?;
-            continue;
-        }
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("解压更新包失败：{e}"))?;
-        }
-        let mut output = File::create(&out).map_err(|e| format!("解压更新包失败：{e}"))?;
-        io::copy(&mut entry, &mut output).map_err(|e| format!("解压更新包失败：{e}"))?;
-        output.flush().map_err(|e| format!("解压更新包失败：{e}"))?;
-    }
-    find_exe_dir(staging, exe_name, 3)
-        .ok_or_else(|| format!("更新包中未找到 {exe_name}"))
-}
-
-fn find_exe_dir(dir: &Path, exe_name: &str, depth: u32) -> Option<PathBuf> {
-    if dir.join(exe_name).is_file() {
-        return Some(dir.to_path_buf());
-    }
-    if depth == 0 {
-        return None;
-    }
-    for entry in fs::read_dir(dir).ok()?.flatten() {
-        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if let Some(found) = find_exe_dir(&entry.path(), exe_name, depth - 1) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn spawn_helper(helper_exe: &Path, staged_root: &Path, dest: &Path) -> Result<(), String> {
-    let cleanup_root = staged_root.parent().unwrap_or(staged_root);
-    let mut cmd = Command::new(helper_exe);
-    cmd.arg(UPDATE_FLAG)
-        .arg(staged_root)
-        .arg(dest)
-        .arg(std::process::id().to_string())
-        .env(CLEANUP_ENV, cleanup_root)
-        .current_dir(staged_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("启动更新程序失败：{e}"))
-}
-
-// ---------- 更新助手进程 ----------
-
-/// 入口：`nbspeak-client.exe --apply-update <staged_root> <dest_dir> <old_pid>`。
-/// 返回进程退出码。
-pub fn run_apply_update(args: &[String]) -> i32 {
-    if args.len() < 3 {
-        return 2;
-    }
-    let src = PathBuf::from(&args[0]);
-    let dest = PathBuf::from(&args[1]);
-    let pid = args[2].parse::<u32>().unwrap_or(0);
-    if pid != 0 {
-        wait_for_pid_exit(pid, Duration::from_secs(20));
-    }
-
-    let mut last_err: Option<io::Error> = None;
-    for _ in 0..30 {
-        match copy_dir_contents(&src, &dest) {
-            Ok(()) => {
-                last_err = None;
-                break;
-            }
-            Err(e) => {
-                last_err = Some(e);
-                thread::sleep(Duration::from_millis(200));
-            }
-        }
-    }
-    if let Some(err) = &last_err {
-        show_apply_error(&format!("更新失败：无法写入安装目录（{err}），请重新下载发布包"));
-    }
-
-    let exe_name = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_os_string()))
-        .unwrap_or_else(|| "nbspeak-client.exe".into());
-    let target = dest.join(exe_name);
-    if target.is_file() {
-        let mut cmd = Command::new(&target);
-        cmd.current_dir(&dest)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const DETACHED_PROCESS: u32 = 0x0000_0008;
-            cmd.creation_flags(DETACHED_PROCESS);
-        }
-        let _ = cmd.spawn();
-    }
-    if last_err.is_some() { 1 } else { 0 }
-}
-
-fn copy_dir_contents(src: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir_all(dest)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let target = dest.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_contents(&entry.path(), &target)?;
-        } else if ty.is_file() {
-            fs::copy(entry.path(), &target)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn wait_for_pid_exit(pid: u32, timeout: Duration) {
-    use std::ffi::c_void;
-    unsafe extern "system" {
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-    if handle.is_null() {
-        thread::sleep(Duration::from_millis(500));
-        return;
-    }
-    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-    unsafe {
-        WaitForSingleObject(handle, ms);
-        CloseHandle(handle);
-    }
-}
-
-#[cfg(not(windows))]
-fn wait_for_pid_exit(_pid: u32, _timeout: Duration) {}
-
-#[cfg(windows)]
-fn show_apply_error(message: &str) {
-    use std::ffi::c_void;
-    unsafe extern "system" {
-        fn MessageBoxW(
-            hwnd: *mut c_void,
-            text: *const u16,
-            caption: *const u16,
-            u_type: u32,
-        ) -> i32;
-    }
-    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let text = to_wide(message);
-    let caption = to_wide("nbspeak 更新失败");
-    unsafe {
-        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10);
-    }
-}
-
-#[cfg(not(windows))]
-fn show_apply_error(_message: &str) {}
-
-/// 新版本启动后延迟清理旧更新临时目录（环境变量由更新助手传给新进程）。
-pub fn schedule_update_cleanup() {
-    let Some(path) = std::env::var_os(CLEANUP_ENV) else {
-        return;
+fn build_platform(exe: &Path, base_url: &str) -> Result<Arc<dyn Platform>, String> {
+    let public_key = parse_public_key(UPDATE_PUBLIC_KEY_HEX)?;
+    let mut cfg = UpdaterConfig::new("nbspeak", CLIENT_VERSION);
+    cfg.bundle_id = "com.nbspeak.client".to_string();
+    cfg.auto_check = false;
+    cfg.auto_install_on_ready = false;
+    cfg.install_on_quit = false;
+    cfg.resume_downloads = true;
+    cfg.initial_delay = Duration::from_secs(3600);
+    cfg.check_interval = Duration::from_secs(3600);
+    cfg.trust = TrustPolicy {
+        ed25519_public_keys: vec![public_key],
+        signature_mode: SignatureMode::Required,
+        enforce_monotonic_sequence: true,
+        ..TrustPolicy::default()
     };
-    // SAFETY: 仅在 main 启动最早期、尚无其他线程读取环境变量时调用。
-    unsafe {
-        std::env::remove_var(CLEANUP_ENV);
+
+    let feed = StaticJsonFeed::new(manifest_url_for_feed(base_url))
+        .with_id(UPDATE_APP)
+        .with_expected_identity(UPDATE_APP, UPDATE_ARTIFACT, UPDATE_CHANNEL)
+        .with_preferred_targets(vec![UPDATE_TARGET.to_string()]);
+    let transport = HttpTransport::new(base_url)?;
+    PlatformBuilder::new(exe.to_path_buf(), cfg)
+        .feed(Arc::new(feed))
+        .transport(Arc::new(transport))
+        .build()
+        .ok_or_else(|| "当前安装方式不支持一键更新".to_string())
+}
+
+fn run_update(app: &AppHandle<UiState>) -> Result<(), String> {
+    let exe = install_target()?;
+    let base_url = update_base_url();
+    let platform = build_platform(&exe, &base_url)?;
+    match platform.check()? {
+        None | Some(Target::Installed(_)) => {
+            post_event(
+                app,
+                UpdateEvent::UpToDate {
+                    latest: CLIENT_VERSION.to_string(),
+                },
+            );
+            Ok(())
+        }
+        Some(Target::External { version, .. }) => Err(format!(
+            "服务器返回了需要手动安装的更新（v{version}），当前安装方式不支持自动替换"
+        )),
+        Some(Target::Restart(version)) => {
+            post_event(
+                app,
+                UpdateEvent::Downloading {
+                    latest: version.clone(),
+                },
+            );
+            platform.stage(&|_step, _done, _total| {})?;
+            platform.install()?;
+            post_event(app, UpdateEvent::Restarting { latest: version });
+            Ok(())
+        }
     }
-    let path = PathBuf::from(path);
-    let _ = thread::Builder::new()
-        .name("nbspeak update cleanup".to_string())
-        .spawn(move || {
-            thread::sleep(Duration::from_secs(2));
-            let _ = fs::remove_dir_all(path);
-        });
+}
+
+// ---------- HTTP 传输（允许自有服务器的 HTTP 地址） ----------
+
+struct HttpTransport {
+    client: reqwest::blocking::Client,
+    insecure_authority: Option<String>,
+}
+
+impl HttpTransport {
+    fn new(base_url: &str) -> Result<Self, String> {
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(900))
+            .user_agent(format!("nbspeak-client/{CLIENT_VERSION}"))
+            .build()
+            .map_err(|e| format!("更新客户端初始化失败：{e}"))?;
+        Ok(Self {
+            client,
+            insecure_authority: insecure_authority(base_url),
+        })
+    }
+
+    fn actual_url(&self, url: &str) -> String {
+        rewrite_insecure_url(url, self.insecure_authority.as_deref())
+    }
+}
+
+fn rewrite_insecure_url(url: &str, insecure_authority: Option<&str>) -> String {
+    let Some(authority) = insecure_authority else {
+        return url.to_string();
+    };
+    let Some(rest) = url.strip_prefix("https://") else {
+        return url.to_string();
+    };
+    if rest == authority || rest.starts_with(&format!("{authority}/")) {
+        format!("http://{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+impl Transport for HttpTransport {
+    fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let url = self.actual_url(&req.url);
+        let mut builder = self.client.get(&url);
+        if let Some(timeout) = req.timeout {
+            builder = builder.timeout(timeout);
+        }
+        for (name, value) in &req.headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|e| TransportError::Policy(format!("无效请求头：{e}")))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|e| TransportError::Policy(format!("无效请求头值：{e}")))?;
+            builder = builder.header(name, value);
+        }
+        let resp = builder
+            .send()
+            .map_err(|e| TransportError::Network(format!("请求更新服务失败：{e}")))?;
+        let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+            .collect();
+        Ok(HttpResponse {
+            status,
+            headers,
+            body: Box::new(resp),
+        })
+    }
+}
+
+/// 供入口函数调用：处理 `rune-update` 的 `--apply-update` 助手进程。
+pub fn handle_apply_update_if_asked() {
+    run_if_asked(|| None);
+}
+
+/// 由入口打印 `--version` 版本标识（`rune-update` 校验更新包版本时依赖该输出）。
+pub fn version_banner() -> String {
+    format!("nbspeak {CLIENT_VERSION} ({UPDATE_CHANNEL})")
 }
 
 #[cfg(test)]
@@ -538,57 +331,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_compare_and_tag_parse() {
-        assert_eq!(parse_version("0.1.0"), Some(Version { major: 0, minor: 1, patch: 0 }));
-        assert_eq!(parse_version("1.2.3"), Some(Version { major: 1, minor: 2, patch: 3 }));
-        assert!(parse_version("1.2").is_none());
-        assert!(parse_version("1.2.3-beta").is_none());
-        assert!(parse_version("v1.2.3").is_none());
-        assert_eq!(parse_client_tag("client-v0.2.0"), parse_version("0.2.0"));
-        assert!(parse_client_tag("server-v0.2.0").is_none());
-        assert!(parse_version("0.10.0").unwrap() > parse_version("0.9.9").unwrap());
+    fn public_key_is_valid_hex_key() {
+        assert_eq!(parse_public_key(UPDATE_PUBLIC_KEY_HEX).unwrap().len(), 32);
+        assert!(parse_public_key("bad").is_err());
     }
 
     #[test]
-    fn picks_latest_client_release_and_skips_other_kinds() {
-        let releases: Vec<GhRelease> = serde_json::from_str(
-            r#"[
-              {"tag_name":"server-v9.9.9","assets":[{"name":"nbspeak-server-v9.9.9-linux-x86_64.tar","browser_download_url":"https://example/server.tar"}]},
-              {"tag_name":"client-v0.1.0","assets":[{"name":"nbspeak-client-v0.1.0-windows-x64.zip","browser_download_url":"https://example/c1.zip"}]},
-              {"tag_name":"client-v0.2.0","draft":true,"assets":[{"name":"nbspeak-client-v0.2.0-windows-x64.zip","browser_download_url":"https://example/c2.zip"}]},
-              {"tag_name":"client-v0.3.0","assets":[{"name":"nbspeak-client-v0.3.0-windows-x64.zip","browser_download_url":"https://example/c3.zip"}]},
-              {"tag_name":"client-v0.2.0","assets":[{"name":"nbspeak-client-v0.2.0-windows-x64.zip","browser_download_url":"https://example/c2.zip"}]}
-            ]"#,
-        )
-        .unwrap();
-        let picked = pick_latest_client(&releases).unwrap();
-        assert_eq!(picked.version, Version { major: 0, minor: 3, patch: 0 });
-        assert_eq!(picked.url, "https://example/c3.zip");
-        assert!(pick_latest_client(&[]).is_err());
+    fn feed_manifest_url_and_http_rewrite() {
+        let base = "http://8.148.158.6:8787";
+        assert_eq!(
+            manifest_url_for_feed(base),
+            "https://8.148.158.6:8787/client/latest.json"
+        );
+        let auth = insecure_authority(base);
+        assert_eq!(
+            rewrite_insecure_url("https://8.148.158.6:8787/client/artifacts/a.tar.zst", auth.as_deref()),
+            "http://8.148.158.6:8787/client/artifacts/a.tar.zst"
+        );
+        assert_eq!(
+            rewrite_insecure_url("https://other.example/a", auth.as_deref()),
+            "https://other.example/a"
+        );
+        let https_base = "https://api.example.com";
+        assert_eq!(insecure_authority(https_base), None);
+        assert_eq!(
+            manifest_url_for_feed(https_base),
+            "https://api.example.com/client/latest.json"
+        );
     }
 
     #[test]
-    fn extracts_zip_and_finds_root_with_exe() {
-        let dir = std::env::temp_dir().join(format!("nbspeak-update-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let zip_path = dir.join("client.zip");
-        {
-            let file = File::create(&zip_path).unwrap();
-            let mut writer = zip::ZipWriter::new(file);
-            let opts = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            writer.start_file("nbspeak-client-windows-x86_64/nbspeak-client.exe", opts).unwrap();
-            writer.write_all(b"exe").unwrap();
-            writer.start_file("nbspeak-client-windows-x86_64/models/q.txt", opts).unwrap();
-            writer.write_all(b"model").unwrap();
-            writer.finish().unwrap();
-        }
-        let staging = dir.join("staging");
-        let root = extract_and_find_root(&zip_path, &staging, "nbspeak-client.exe").unwrap();
-        assert!(root.ends_with("nbspeak-client-windows-x86_64"));
-        assert!(root.join("nbspeak-client.exe").is_file());
-        assert!(root.join("models/q.txt").is_file());
-        let _ = fs::remove_dir_all(&dir);
+    fn version_banner_matches_rune_update_format() {
+        assert_eq!(version_banner(), format!("nbspeak {CLIENT_VERSION} (stable)"));
     }
 }

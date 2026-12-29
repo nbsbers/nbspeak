@@ -8,6 +8,7 @@ Image=localhost/nbspeak-server:latest
 ContainerName=nbspeak-server
 Network=host
 EnvironmentFile=/etc/nbspeak/server.env
+Volume=/var/lib/nbspeak/releases:/var/lib/nbspeak/releases:ro
 
 [Service]
 Restart=always

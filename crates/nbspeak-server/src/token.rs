@@ -89,6 +89,7 @@ mod tests {
             api_key: "devkey".to_string(),
             api_secret: "devsecret".to_string(),
             bind_addr: "127.0.0.1:8787".parse().unwrap(),
+            update_dir: std::env::temp_dir().join("nbspeak-server-test-updates"),
         }
     }
 

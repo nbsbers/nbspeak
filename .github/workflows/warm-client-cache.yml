@@ -42,6 +42,19 @@ jobs:
             cargo install --git https://github.com/anomalyco/rune --rev fbd2fa8c73c98b1a9f09ede28b907eb611edebab rune-cli --root target/rune-cli
           }
 
+      - name: 缓存 rune-update 工具
+        uses: actions/cache@v6
+        with:
+          path: target/update-tools
+          key: update-tools-fbd2fa8c73c98b1a9f09ede28b907eb611edebab-windows
+
+      - name: 安装 rune-update 工具
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "target/update-tools/bin/rune-update-pack.exe")) {
+            cargo install --git https://github.com/anomalyco/rune --rev fbd2fa8c73c98b1a9f09ede28b907eb611edebab rune-update --features packaging,fast-diff --bin rune-update-pack --bin rune-update-sign --locked --root target/update-tools
+          }
+
   client-release-cache:
     name: 预热客户端 release 缓存
     runs-on: windows-latest

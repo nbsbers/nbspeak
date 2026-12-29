@@ -630,7 +630,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -899,6 +899,12 @@ dependencies = [
  "http-body",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "http-range-header"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
 
 [[package]]
 name = "httparse"
@@ -1565,6 +1571,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
+name = "mime_guess"
+version = "2.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
+dependencies = [
+ "mime",
+ "unicase",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1601,6 +1617,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rune",
  "rune-kit",
+ "rune-update",
  "serde",
  "serde_json",
  "tokio",
@@ -1618,6 +1635,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tower-http",
  "url",
  "uuid",
 ]
@@ -1739,7 +1757,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 3.0.12",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2244,7 +2262,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2538,6 +2556,11 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
 
 [[package]]
+name = "rune-base64"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
+
+[[package]]
 name = "rune-codecs"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
@@ -2740,6 +2763,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-http"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
+
+[[package]]
 name = "rune-hunspell"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
@@ -2866,6 +2894,11 @@ dependencies = [
  "rune-core",
  "rune-motion",
 ]
+
+[[package]]
+name = "rune-patch"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
 
 [[package]]
 name = "rune-present"
@@ -2996,6 +3029,11 @@ dependencies = [
  "rune-svg",
  "rune-text",
 ]
+
+[[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
 
 [[package]]
 name = "rune-shape"
@@ -3182,6 +3220,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
+dependencies = [
+ "libc",
+ "rune-base64",
+ "rune-core",
+ "rune-http",
+ "rune-json",
+ "rune-objc",
+ "rune-patch",
+ "rune-sha",
+ "rune-unicode",
+ "rune-win32",
+ "rune-zstd",
+]
+
+[[package]]
 name = "rune-vector"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
@@ -3277,6 +3333,11 @@ source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b90
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rune-zstd"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=fbd2fa8c73c98b1a9f09ede28b907eb611edebab#fbd2fa8c73c98b1a9f09ede28b907eb611edebab"
 
 [[package]]
 name = "rustc-hash"
@@ -3661,7 +3722,7 @@ dependencies = [
  "fastrand",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3889,10 +3950,19 @@ checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
  "bitflags 2.13.3",
  "bytes",
+ "futures-core",
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
+ "http-range-header",
+ "httpdate",
+ "mime",
+ "mime_guess",
+ "percent-encoding",
  "pin-project-lite",
+ "tokio",
+ "tokio-util",
  "tower",
  "tower-layer",
  "tower-service",
@@ -3962,6 +4032,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"
@@ -4198,7 +4274,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
