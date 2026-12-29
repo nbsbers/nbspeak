@@ -12,8 +12,24 @@ use crate::session::runner::{SessionEvent, SessionHandle};
 use crate::session::snapshot::{ConnectionState, Member, RoomSnapshot};
 use crate::ui::close_flow::CloseFlow;
 
-/// token 服务地址默认值。
+/// token 服务地址开发默认值。
 pub const DEFAULT_TOKEN_URL: &str = "http://127.0.0.1:8787";
+
+/// 内置 token 服务地址（加入页不显示输入框）：
+/// 运行时环境变量 `NBSPEAK_TOKEN_URL` > 编译期注入的 `NBSPEAK_TOKEN_URL`（发布构建）> [`DEFAULT_TOKEN_URL`]。
+pub fn default_token_url() -> String {
+    if let Ok(value) = std::env::var("NBSPEAK_TOKEN_URL") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    option_env!("NBSPEAK_TOKEN_URL")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_TOKEN_URL)
+        .to_string()
+}
 /// 房间名最小长度（去除首尾空白后，按 Unicode 标量计数）。
 pub const ROOM_MIN_LEN: usize = 1;
 /// 房间名最大长度（与服务端 `MAX_ROOM_LEN` 一致）。
@@ -155,7 +171,7 @@ pub fn validate_nickname(raw: &str) -> Result<String, String> {
 pub struct UiState {
     /// 当前页面（默认加入页）。
     pub page: Page,
-    /// token 服务地址输入框内容（默认 [`DEFAULT_TOKEN_URL`]）。
+    /// token 服务地址（内置，不在加入页显示）。
     pub token_url: TextEdit,
     /// 房间名输入框内容。
     pub room: TextEdit,
@@ -189,7 +205,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             page: Page::Join,
-            token_url: TextEdit::new(DEFAULT_TOKEN_URL),
+            token_url: TextEdit::new(default_token_url()),
             room: TextEdit::new(""),
             nickname: TextEdit::new(""),
             errors: FieldErrors::default(),

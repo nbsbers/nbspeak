@@ -55,6 +55,8 @@ curl.exe -X POST "http://127.0.0.1:8787/token" -H "Content-Type: application/jso
 
 ## 构建与打包
 
+token 服务地址由客户端内置（加入页不输入）：本地开发默认 `http://127.0.0.1:8787`，可用运行时环境变量 `NBSPEAK_TOKEN_URL` 覆盖；发布构建通过同名环境变量注入线上地址，CI 发布工作流从仓库 Variable `NBSPEAK_TOKEN_URL` 读取。
+
 ```powershell
 # 发布构建（生成可执行文件、垫片与模型到 target/release/）
 cargo build --release -p nbspeak-client
@@ -102,7 +104,7 @@ rune bundle -p nbspeak-client --name nbspeak --id com.nbspeak.client --format wi
 
 ## 局域网与降级验收
 
-- 第二台机器：加入页 token 服务地址填 `http://<主机局域网IP>:8787`；主机 `nbspeak-server` 设 `BIND_ADDR=0.0.0.0:8787`、`LIVEKIT_URL=ws://<局域网IP>:7880`，防火墙放行 `7880/7881/8787/tcp` 与 `50000-60000/udp`。
+- 第二台机器：以 `NBSPEAK_TOKEN_URL=http://<主机局域网IP>:8787` 启动客户端（或使用注入该地址的构建）；主机 `nbspeak-server` 设 `BIND_ADDR=0.0.0.0:8787`、`LIVEKIT_URL=ws://<局域网IP>:7880`，防火墙放行 `7880/7881/8787/tcp` 与 `50000-60000/udp`。
 - 降级路径：
   - 改名 `models/quality48/onnx` 目录 → 房间页显示“降噪不可用”，仍可通话；
   - 禁用默认输出设备 → 显示“输出设备不可用”，仍可发送；

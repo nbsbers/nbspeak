@@ -1,23 +1,13 @@
 //! 加入页。
 //!
-//! 字段：token 服务地址（默认 `http://127.0.0.1:8787`）、房间名、昵称；
+//! 表单项只有房间名与昵称（token 服务地址内置，不经界面输入）。
 //! 提交前做本地校验，非法时只在对应字段下显示中文提示且不发起请求；
-//! 校验通过后进入“加入中”状态并禁用加入按钮（会话接线见 6.3 TODO）。
-//!
-//! 无头验证（已实际运行）：
-//! ```text
-//! cargo run -p nbspeak-client -- --snap target/join-default.png
-//! cargo run -p nbspeak-client -- --snap target/join-errors.png --scene join-errors
-//! cargo run -p nbspeak-client -- --snap target/join-submitting.png --scene join-submitting
-//! cargo run -p nbspeak-client -- --tree target/join-default.json
-//! cargo run -p nbspeak-client -- --tree target/join-errors.json --scene join-errors
-//! cargo run -p nbspeak-client -- --tree target/join-submitting.json --scene join-submitting
-//! ```
+//! 校验通过后进入“加入中”状态并禁用加入按钮。
 
 use rune::{Cx, El, TextStyle, col, row, text};
 use rune_kit::{Button, ButtonVariant, Field, KitCx, TextInput};
 
-use super::state::{DEFAULT_TOKEN_URL, NICKNAME_MAX_LEN, ROOM_MAX_LEN, UiState};
+use super::state::{NICKNAME_MAX_LEN, ROOM_MAX_LEN, UiState};
 
 /// 提交加入：校验通过后置“加入中”并启动会话（会话事件经桥接层回写 UiState）。
 pub(crate) fn submit_from_ui(s: &mut UiState) {
@@ -29,24 +19,6 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let c = &k.c;
 
     let title_style = TextStyle::new(24.0, 640.0).lh(32.0);
-
-    // token 服务地址输入
-    let token_input = TextInput::new(&s.token_url)
-        .label("Token 服务地址")
-        .placeholder(DEFAULT_TOKEN_URL)
-        .width(None)
-        .invalid(s.errors.token_url.is_some())
-        .on_edit(|s: &mut UiState| &mut s.token_url)
-        .on_change(|s: &mut UiState, _| s.on_token_url_edited())
-        .on_submit(|s: &mut UiState, _| submit_from_ui(s))
-        .build(&k)
-        .key("join-token-url");
-    let token_field = Field::new()
-        .label("Token 服务地址")
-        .control(token_input)
-        .error_opt(s.errors.token_url.clone())
-        .build(&k)
-        .key("join-token-field");
 
     // 房间名输入
     let room_input = TextInput::new(&s.room)
@@ -99,7 +71,6 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .key("join-form")
         .w_full()
         .gap(14.0)
-        .child(token_field)
         .child(room_field)
         .child(nickname_field)
         .child(row().w_full().child(submit));
@@ -208,8 +179,6 @@ mod tests {
         let rt = runtime(UiState::default());
         for key in [
             "join-page",
-            "join-token-field",
-            "join-token-url",
             "join-room-field",
             "join-room",
             "join-nickname-field",
@@ -218,11 +187,16 @@ mod tests {
         ] {
             assert!(has_key(&rt, key), "默认加入页缺少关键元素 {key}");
         }
+        // 加入页不出现 token 服务地址输入（地址内置）
+        assert!(!has_key(&rt, "join-token-url"), "加入页不应显示 token 服务地址输入框");
+        assert!(!has_key(&rt, "join-token-field"));
         let tree = a11y_text(&rt);
-        for needle in ["Token 服务地址", "房间名", "昵称", "加入", "http://127.0.0.1:8787"] {
+        for needle in ["房间名", "昵称", "加入"] {
             assert!(tree.contains(needle), "无障碍树缺少文案 {needle}: {tree}");
         }
-        // 默认值直接写在输入缓冲里
+        assert!(!tree.contains("Token 服务地址"), "不需要用户输入服务地址: {tree}");
+        // 内置地址来自配置（默认本地开发地址）
+        assert_eq!(rt.state.token_url_text(), crate::ui::state::default_token_url());
         assert_eq!(rt.state.token_url_text(), "http://127.0.0.1:8787");
         // 默认未加入中：按钮可用
         let submit = rt
@@ -235,40 +209,29 @@ mod tests {
     }
 
     #[test]
-    fn ui_join_errors_scene_shows_three_field_errors() {
+    fn ui_join_errors_scene_shows_field_errors() {
         let rt = runtime_scene("join-errors");
         let tree = a11y_text(&rt);
-        for needle in [
-            "token 服务地址需为合法的 http:// 或 https:// URL",
-            "房间名不能为空",
-            "昵称不能超过 24 个字符",
-        ] {
+        for needle in ["房间名不能为空", "昵称不能超过 24 个字符"] {
             assert!(tree.contains(needle), "错误态缺少提示 {needle}: {tree}");
         }
         assert!(rt.state.errors.room.is_some());
         assert!(rt.state.errors.nickname.is_some());
-        assert!(rt.state.errors.token_url.is_some());
         assert!(!rt.state.joining, "错误态不是加入中");
     }
 
     #[test]
     fn ui_join_invalid_submit_does_not_join_and_shows_errors() {
         let mut state = UiState::default();
-        state.set_token_url("not-a-url");
         state.set_room("   ");
         state.set_nickname("昵".repeat(25));
         let mut rt = runtime(state);
         click(&mut rt, "join-submit");
-        assert!(rt.state.errors.token_url.is_some());
         assert!(rt.state.errors.room.is_some());
         assert!(rt.state.errors.nickname.is_some());
         assert!(!rt.state.joining, "非法输入不得进入加入中");
         let tree = a11y_text(&rt);
-        for needle in [
-            "token 服务地址需为合法的 http:// 或 https:// URL",
-            "房间名不能为空",
-            "昵称不能超过 24 个字符",
-        ] {
+        for needle in ["房间名不能为空", "昵称不能超过 24 个字符"] {
             assert!(tree.contains(needle), "提交后应显示提示 {needle}: {tree}");
         }
     }
