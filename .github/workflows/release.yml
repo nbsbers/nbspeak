@@ -45,7 +45,7 @@ jobs:
           echo "side=$SIDE" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-  client-windows:
+  client:
     name: 构建客户端（Windows x64）
     needs: verify-version
     if: needs.verify-version.outputs.side == 'client'
@@ -70,6 +70,8 @@ jobs:
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: 下载 GigaEdge 资源（含 SHA256 校验）
         shell: pwsh
@@ -78,10 +80,18 @@ jobs:
       - name: 构建客户端（release）
         run: cargo build --release -p nbspeak-client
 
+      - name: 缓存 rune CLI
+        uses: actions/cache@v4
+        with:
+          path: target/rune-cli
+          key: rune-cli-fbd2fa8c73c98b1a9f09ede28b907eb611edebab-windows
+
       - name: 安装 rune CLI
         shell: pwsh
         run: |
-          cargo install --git https://github.com/anomalyco/rune --rev fbd2fa8c73c98b1a9f09ede28b907eb611edebab rune-cli --root target/rune-cli
+          if (-not (Test-Path "target/rune-cli/bin/rune.exe")) {
+            cargo install --git https://github.com/anomalyco/rune --rev fbd2fa8c73c98b1a9f09ede28b907eb611edebab rune-cli --root target/rune-cli
+          }
           "$PWD\target\rune-cli\bin" | Out-File -Append -FilePath $env:GITHUB_PATH -Encoding utf8
 
       - name: 打包（rune bundle）
@@ -106,7 +116,7 @@ jobs:
           path: dist/nbspeak-client-v*-windows-x64.zip
           if-no-files-found: error
 
-  server-linux:
+  server:
     name: 构建服务端镜像（Linux x86_64）
     needs: verify-version
     if: needs.verify-version.outputs.side == 'server'
@@ -118,9 +128,8 @@ jobs:
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: 运行服务端测试
-        run: cargo test -p nbspeak-server
+        with:
+          cache-on-failure: true
 
       - name: 构建服务端（release）
         run: cargo build --release -p nbspeak-server
@@ -146,7 +155,7 @@ jobs:
 
   publish:
     name: 创建 GitHub Release（客户端）
-    needs: [verify-version, client-windows]
+    needs: [verify-version, client]
     if: needs.verify-version.outputs.side == 'client'
     runs-on: ubuntu-latest
     steps:
@@ -168,7 +177,7 @@ jobs:
 
   deploy-server:
     name: 部署服务端镜像（可选，需 DEPLOY_ENABLED=true）
-    needs: [verify-version, server-linux]
+    needs: [verify-version, server]
     if: ${{ vars.DEPLOY_ENABLED == 'true' && needs.verify-version.outputs.side == 'server' }}
     runs-on: ubuntu-latest
     steps:

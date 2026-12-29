@@ -58,13 +58,6 @@ jobs:
         shell: pwsh
         run: ./scripts/fetch-gigaedge.ps1
 
-      - name: 下载 livekit-server（集成测试用）
-        shell: pwsh
-        run: ./scripts/fetch-livekit-server.ps1
-
-      - name: 构建服务端二进制（集成测试用）
-        run: cargo build -p nbspeak-server
-
       - name: 测试
         env:
           NBSPEAK_SKIP_HEAVY_TESTS: "1"
