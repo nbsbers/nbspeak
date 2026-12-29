@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! nbspeak-client 入口。
 //!
 //! `rune::run` 启动 Rune 窗口（支持无头 `--snap`/`--tree`/`--script` 工具参数）；
