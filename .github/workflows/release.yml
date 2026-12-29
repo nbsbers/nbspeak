@@ -1,8 +1,12 @@
 name: Release
 
+# 客户端与服务端独立发版：
+#   客户端：bump-version.ps1 -Package client -Version X.Y.Z → tag client-vX.Y.Z → GitHub Release
+#   服务端：bump-version.ps1 -Package server -Version X.Y.Z → tag server-vX.Y.Z → 构建镜像并部署
+
 on:
   push:
-    tags: ["v*"]
+    tags: ["client-v*", "server-v*"]
 
 permissions:
   contents: write
@@ -13,9 +17,10 @@ concurrency:
 
 jobs:
   verify-version:
-    name: 校验 tag 与 Cargo.toml 版本一致
+    name: 校验 tag 与对应 crate 版本一致
     runs-on: ubuntu-latest
     outputs:
+      side: ${{ steps.ver.outputs.side }}
       version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
@@ -24,18 +29,26 @@ jobs:
         name: 对比版本
         run: |
           set -euo pipefail
-          VER=$(grep -m1 -E '^version = "' Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')
-          TAG="${GITHUB_REF_NAME#v}"
-          echo "Cargo.toml=$VER tag=$TAG"
-          if [ "$VER" != "$TAG" ]; then
-            echo "::error::tag $GITHUB_REF_NAME 与 Cargo.toml 版本 $VER 不一致：请先运行 scripts/bump-version.ps1 并提交"
+          TAG="$GITHUB_REF_NAME"
+          case "$TAG" in
+            client-v*) SIDE=client; MANIFEST=crates/nbspeak-client/Cargo.toml ;;
+            server-v*) SIDE=server; MANIFEST=crates/nbspeak-server/Cargo.toml ;;
+            *) echo "::error::tag $TAG 必须以 client-v 或 server-v 开头"; exit 1 ;;
+          esac
+          VER=$(grep -m1 -E '^version = "' "$MANIFEST" | sed -E 's/^version = "([^"]+)".*/\1/')
+          WANT="${TAG#${SIDE}-v}"
+          echo "$MANIFEST=$VER tag=$TAG"
+          if [ "$VER" != "$WANT" ]; then
+            echo "::error::tag $TAG 与 $MANIFEST 版本 $VER 不一致：请先运行 scripts/bump-version.ps1 -Package $SIDE 并提交"
             exit 1
           fi
+          echo "side=$SIDE" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
   client-windows:
     name: 构建客户端（Windows x64）
     needs: verify-version
+    if: needs.verify-version.outputs.side == 'client'
     runs-on: windows-latest
     env:
       # 线上 token 服务地址来自仓库 Variable（客户端内置，加入页不输入）
@@ -96,6 +109,7 @@ jobs:
   server-linux:
     name: 构建服务端镜像（Linux x86_64）
     needs: verify-version
+    if: needs.verify-version.outputs.side == 'server'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -133,6 +147,7 @@ jobs:
   publish:
     name: 创建 GitHub Release（客户端）
     needs: [verify-version, client-windows]
+    if: needs.verify-version.outputs.side == 'client'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -148,13 +163,13 @@ jobs:
           ls -la dist
           gh release create "$GITHUB_REF_NAME" dist/nbspeak-client-v*-windows-x64.zip \
             --repo "$GITHUB_REPOSITORY" \
-            --title "nbspeak $GITHUB_REF_NAME" \
+            --title "nbspeak-client ${{ needs.verify-version.outputs.version }}" \
             --generate-notes
 
   deploy-server:
     name: 部署服务端镜像（可选，需 DEPLOY_ENABLED=true）
-    needs: [publish, server-linux]
-    if: ${{ vars.DEPLOY_ENABLED == 'true' }}
+    needs: [verify-version, server-linux]
+    if: ${{ vars.DEPLOY_ENABLED == 'true' && needs.verify-version.outputs.side == 'server' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

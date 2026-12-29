@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "nbspeak-server"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "axum",
  "jsonwebtoken 9.3.1",
