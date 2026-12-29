@@ -1299,6 +1299,10 @@ mod tests {
 
     #[test]
     fn integration_two_sessions_join_see_each_other_and_leave() {
+        if std::env::var_os("NBSPEAK_SKIP_HEAVY_TESTS").is_some() {
+            println!("跳过双会话集成测试（NBSPEAK_SKIP_HEAVY_TESTS）");
+            return;
+        }
         let _guard = integration_stack_guard();
         let root = workspace_root();
         let livekit_exe = root.join("tools").join("livekit-server.exe");
@@ -1486,6 +1490,10 @@ mod tests {
 
     #[test]
     fn integration_participant_rename_syncs_to_remote_snapshot() {
+        if std::env::var_os("NBSPEAK_SKIP_HEAVY_TESTS").is_some() {
+            println!("跳过改名集成测试（NBSPEAK_SKIP_HEAVY_TESTS）");
+            return;
+        }
         let _guard = integration_stack_guard();
         let Some((_livekit, _server)) = start_local_stack() else {
             return;
