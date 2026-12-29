@@ -186,6 +186,13 @@ jobs:
           }
           & "$PWD\target\update-tools\bin\rune-update-sign.exe" @signArgs
           if ($LASTEXITCODE -ne 0) { throw "rune-update-sign 失败" }
+          if ($prevPayload -and $patch -and $prevVersion) {
+            $manifest = Get-Content "dist/latest.json" -Raw | ConvertFrom-Json
+            foreach ($p in $manifest.release.targets.'windows-x64-zst'.patches) {
+              $p | Add-Member -NotePropertyName from_version -NotePropertyValue $prevVersion -Force
+            }
+            $manifest | ConvertTo-Json -Depth 12 | Set-Content "dist/latest.json" -Encoding utf8NoBOM
+          }
           Remove-Item "dist/prev.tar.zst" -ErrorAction SilentlyContinue
           Get-ChildItem dist | Select-Object Name, Length
 
