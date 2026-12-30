@@ -9,8 +9,8 @@ use rune_kit::{
 use crate::api::ChannelDetail;
 use crate::session::snapshot::Member;
 use crate::ui::icons::{
-    DOTS, EXIT, PLUS, SETTINGS, SPEAKER, display_level, mic_level_icon, muted_member_icon,
-    signal_bars,
+    DOTS, EXIT, HEADPHONES, PLUS, SETTINGS, SPEAKER, display_level, level_bar, mic_state_icon,
+    muted_member_icon, signal_bars,
 };
 use crate::ui::state::{
     ConfirmAction, ModalState, UiState, domain_avatar_char,
@@ -469,37 +469,29 @@ fn channel_card(
         .key(format!("channel-members-{}", channel_id))
         .w_full()
         .gap(4.0);
-    if realtime_members.is_empty() {
-        members_col = members_col.child(
-            text("—")
-                .key(format!("channel-empty-{}", channel_id))
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-    } else {
-        for member in &realtime_members {
-            members_col = members_col.child(if joined {
-                joined_member_row(member, s, k)
-            } else {
-                row()
-                    .key(format!("channel-{}-member-{}", channel_id, member.identity))
-                    .w_full()
-                    .px(4.0)
-                    .py(2.0)
-                    .child(
-                        text(member.name.clone())
-                            .key(format!(
-                                "channel-{}-member-name-{}",
-                                channel_id, member.identity
-                            ))
-                            .font(k.ty.small)
-                            .color(c.text_muted),
-                    )
-            });
-        }
+    for member in &realtime_members {
+        members_col = members_col.child(if joined {
+            joined_member_row(member, s, k)
+        } else {
+            row()
+                .key(format!("channel-{}-member-{}", channel_id, member.identity))
+                .w_full()
+                .h(34.0)
+                .px(4.0)
+                .center_y()
+                .child(
+                    text(member.name.clone())
+                        .key(format!(
+                            "channel-{}-member-name-{}",
+                            channel_id, member.identity
+                        ))
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                )
+        });
     }
 
-    col()
+    let mut card = col()
         .key(format!("channel-{}", channel_id))
         .w_full()
         .px(10.0)
@@ -508,8 +500,11 @@ fn channel_card(
         .radius(k.radius.md)
         .border(1.0, if joined { c.bg_accent } else { c.border_base })
         .fill(if joined { c.layer_03 } else { c.layer_02 })
-        .child(header)
-        .child(members_col)
+        .child(header);
+    if !realtime_members.is_empty() {
+        card = card.child(members_col);
+    }
+    card
 }
 
 fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
@@ -517,6 +512,7 @@ fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
     let speaking = m.speaking;
     let mut content = row()
         .w_full()
+        .h(34.0)
         .gap(6.0)
         .center_y()
         .child(
@@ -527,22 +523,32 @@ fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
                 .grow(1.0)
                 .truncate(),
         );
-    if m.is_local {
-        content = content.child(
-            text("我")
-                .key(format!("member-me-{}", m.identity))
-                .font(k.ty.small_medium)
-                .color(c.text_contrast)
-                .px(4.0)
-                .radius(k.radius.sm)
-                .fill(c.bg_accent),
-        );
-    }
     if m.muted {
         content = content.child(muted_member_icon(
             k,
             &format!("member-muted-{}", m.identity),
         ));
+    }
+    if m.is_local {
+        content = content.child(
+            el()
+                .size(22.0, 22.0)
+                .center()
+                .child(
+                    el()
+                        .key(format!("member-me-{}", m.identity))
+                        .h(18.0)
+                        .px(5.0)
+                        .radius(k.radius.sm)
+                        .fill(c.bg_accent)
+                        .center()
+                        .child(
+                            text("我")
+                                .font(k.ty.small_medium)
+                                .color(c.text_contrast),
+                        ),
+                ),
+        );
     }
     if !m.is_local {
         let id = m.identity.clone();
@@ -560,8 +566,6 @@ fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
         .key(format!("member-{}", m.identity))
         .w_full()
         .px(8.0)
-        .py(5.0)
-        .gap(4.0)
         .radius(k.radius.sm)
         .border(1.0, if speaking { c.success.fg } else { c.border_base })
         .fill(c.layer_02)
@@ -588,6 +592,7 @@ fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(6.0)
+                .pb(6.0)
                 .child(slider)
                 .child(
                     text(format!("{volume}%"))
@@ -636,7 +641,7 @@ fn build_footer(s: &UiState, k: &Kit) -> El {
         .w_full()
         .center_y()
         .gap(8.0)
-        .child(rune::icon(&crate::ui::icons::SPEAKER, 16.0).color(c.icon_muted))
+        .child(rune::icon(&HEADPHONES, 16.0).color(c.icon_muted))
         .child(master_slider)
         .child(
             text(format!("{}%", s.master_volume))
@@ -646,7 +651,7 @@ fn build_footer(s: &UiState, k: &Kit) -> El {
         );
 
     let level = display_level(s);
-    let mic_icon = mic_level_icon(level, s.local_muted, joined, k, "footer-mic-icon");
+    let mic_icon = mic_state_icon(s.local_muted, joined, k, "footer-mic-icon");
     let mic_button = el()
         .key("footer-mute")
         .px(6.0)
@@ -659,6 +664,13 @@ fn build_footer(s: &UiState, k: &Kit) -> El {
         .help(if s.local_muted { "取消静音" } else { "静音" })
         .on_press(|s: &mut UiState| s.toggle_mute())
         .child(mic_icon);
+    let meter = level_bar(level, s.local_muted, joined, k, "footer-mic-level");
+    let mic_group = row()
+        .key("footer-mic-group")
+        .center_y()
+        .gap(8.0)
+        .child(mic_button)
+        .child(meter);
 
     let leave_button = IconButton::new(&EXIT)
         .variant(IconButtonVariant::GhostDanger)
@@ -674,7 +686,7 @@ fn build_footer(s: &UiState, k: &Kit) -> El {
         .w_full()
         .center_y()
         .gap(12.0)
-        .child(mic_button)
+        .child(mic_group)
         .child(el().grow(1.0))
         .child(leave_button);
 
@@ -1009,7 +1021,6 @@ mod tests {
             "channel-list",
             "channel-c1",
             "channel-c2",
-            "channel-empty-c2",
             "footer",
             "footer-nickname",
             "connection-quality",
@@ -1028,11 +1039,18 @@ mod tests {
         assert!(!has_key(&rt, "member-volume-btn-u2"));
         assert!(!tree.contains("说话中"));
         assert!(!tree.contains("双击"));
+        // 空频道不显示横条占位
+        assert!(!has_key(&rt, "channel-empty-c2"), "没人的频道不应显示横条");
+        assert!(!has_key(&rt, "channel-c2-member-u2"));
         // 普通成员看不到邀请码与新建频道；右栏不放创建/加入域，左栏域头像不带三点
         assert!(!has_key(&rt, "invite-code"));
         assert!(!has_key(&rt, "create-channel-btn"));
         assert!(!has_key(&rt, "add-domain-inline"));
         assert!(!has_key(&rt, "domain-menu-btn-d2"));
+        // 成员的 item 高度一致
+        let h1 = find_el(&rt, "channel-c1-member-u2").rect[3];
+        let h2 = find_el(&rt, "channel-c1-member-u3").rect[3];
+        assert!((h1 - h2).abs() < 0.01, "成员 item 高度应一致：{h1} vs {h2}");
     }
 
     #[test]
@@ -1164,6 +1182,31 @@ mod tests {
     }
 
     #[test]
+    fn local_muted_icon_precedes_me_badge_and_aligns_with_remote_muted() {
+        let rt = runtime_scene("home-muted");
+        let local_muted = find_el(&rt, "member-muted-u1");
+        let me = find_el(&rt, "member-me-u1");
+        let remote_muted = find_el(&rt, "member-muted-u3");
+        let remote_speaker = find_el(&rt, "member-volume-btn-u2");
+        assert!(
+            local_muted.rect[0] < me.rect[0],
+            "本机静音图标应位于“我”左侧"
+        );
+        let local_cx = local_muted.rect[0] + local_muted.rect[2] * 0.5;
+        let remote_cx = remote_muted.rect[0] + remote_muted.rect[2] * 0.5;
+        assert!(
+            (local_cx - remote_cx).abs() < 0.6,
+            "本机与远端静音图标应垂直对齐：{local_cx} vs {remote_cx}"
+        );
+        let me_cx = me.rect[0] + me.rect[2] * 0.5;
+        let spk_cx = remote_speaker.rect[0] + remote_speaker.rect[2] * 0.5;
+        assert!(
+            (me_cx - spk_cx).abs() < 0.6,
+            "“我”与喇叭图标应垂直对齐：{me_cx} vs {spk_cx}"
+        );
+    }
+
+    #[test]
     fn footer_signal_bars_quality_colors_and_disabled_states() {
         // 映射函数
         assert_eq!(signal_visual(ConnectionQuality::Excellent, false, true).bars, 4);
@@ -1185,7 +1228,9 @@ mod tests {
         assert!(find_el(&rt, "footer-leave").disabled, "未加入离开按钮禁用");
         let mute = find_el(&rt, "footer-mute");
         assert!(mute.disabled, "未加入静音键禁用");
-        assert_eq!(find_el(&rt, "footer-mic-icon-fill").rect[3], 0.0);
+        assert_eq!(find_el(&rt, "footer-mic-level-fill").rect[2], 0.0);
+        assert!(has_key(&rt, "footer-mic-icon-mic"));
+        assert!(!has_key(&rt, "footer-mic-icon-slash"));
         for i in 0..4 {
             assert!(has_key(&rt, &format!("connection-quality-bar-{i}")));
         }
@@ -1214,30 +1259,33 @@ mod tests {
     }
 
     #[test]
-    fn footer_mic_fill_and_mute_leave_controls() {
+    fn footer_mic_level_bar_and_mute_leave_controls() {
         let rt = runtime_scene("home-speaking");
-        let fill = find_el(&rt, "footer-mic-icon-fill");
+        let fill = find_el(&rt, "footer-mic-level-fill");
         assert!(
-            (fill.rect[3] - 0.72 * 16.0).abs() < 0.6,
-            "麦克风图标内部填充应随电平变化：{}",
-            fill.rect[3]
+            (fill.rect[2] - 0.72 * 72.0).abs() < 0.6,
+            "电平横条宽度应随电平变化：{}",
+            fill.rect[2]
         );
+        assert!(has_key(&rt, "footer-mic-icon-mic"));
+        assert!(!has_key(&rt, "footer-mic-icon-slash"));
         assert!(a11y_text(&rt).contains("阿强") || a11y_text(&rt).contains("小明"));
-        // 静音按钮点击立即切换并归零填充
+        // 静音按钮点击立即切换并归零电平条
         let mut rt = rt;
         click(&mut rt, "footer-mute");
         assert!(rt.state.local_muted);
         rt.invalidate();
         rt.settle_all();
         rt.frame(0.0);
-        assert_eq!(find_el(&rt, "footer-mic-icon-fill").rect[3], 0.0);
+        assert_eq!(find_el(&rt, "footer-mic-level-fill").rect[2], 0.0);
         assert!(has_key(&rt, "footer-mic-icon-slash"));
+        assert!(!has_key(&rt, "footer-mic-icon-mic"));
         click(&mut rt, "footer-mute");
         assert!(!rt.state.local_muted);
 
         // 静音场景
         let rt = runtime_scene("home-muted");
-        assert_eq!(find_el(&rt, "footer-mic-icon-fill").rect[3], 0.0);
+        assert_eq!(find_el(&rt, "footer-mic-level-fill").rect[2], 0.0);
         assert!(has_key(&rt, "footer-mic-icon-slash"));
         assert!(a11y_text(&rt).contains("小明"));
         // 已加入：离开可用
@@ -1284,6 +1332,22 @@ mod tests {
         assert!(has_key(&rt, "member-muted-u3"));
         assert!(!has_key(&rt, "member-volume-btn-u1"), "本机无成员音量");
         assert!(has_key(&rt, "member-volume-btn-u2"));
+        // 所有成员 item 高度一致；“我”与喇叭图标垂直对齐（同一右侧槽位居中）
+        let h1 = find_el(&rt, "member-u1").rect[3];
+        let h2 = find_el(&rt, "member-u2").rect[3];
+        let h3 = find_el(&rt, "member-u3").rect[3];
+        assert!(
+            (h1 - h2).abs() < 0.01 && (h2 - h3).abs() < 0.01,
+            "成员 item 高度应一致：{h1}, {h2}, {h3}"
+        );
+        let me = find_el(&rt, "member-me-u1");
+        let spk = find_el(&rt, "member-volume-btn-u2");
+        let me_cx = me.rect[0] + me.rect[2] * 0.5;
+        let spk_cx = spk.rect[0] + spk.rect[2] * 0.5;
+        assert!(
+            (me_cx - spk_cx).abs() < 0.6,
+            "“我”与喇叭图标应垂直对齐：{me_cx} vs {spk_cx}"
+        );
         // 展开远端成员音量面板
         click(&mut rt, "member-volume-btn-u2");
         assert_eq!(rt.state.volume_panel_member.as_deref(), Some("u2"));

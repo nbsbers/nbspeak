@@ -4,7 +4,7 @@ use rune::{Cx, El, col, row, text};
 use rune_kit::{Button, ButtonVariant, KitCx, Slider, TextInput};
 
 use crate::update::{CLIENT_VERSION, UpdateStatus};
-use crate::ui::icons::{display_level, mic_level_icon};
+use crate::ui::icons::{display_level, level_bar, mic_state_icon};
 use crate::ui::main::build_modal;
 use crate::ui::state::{
     THRESHOLD_MAX, THRESHOLD_MIN, THRESHOLD_STEP, UiState,
@@ -96,7 +96,9 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
 
     // 麦克风
     let level = display_level(s);
-    let mic_icon = mic_level_icon(level, s.local_muted, s.is_joined(), &k, "settings-mic-icon");
+    let joined = s.is_joined();
+    let mic_icon = mic_state_icon(s.local_muted, joined, &k, "settings-mic-icon");
+    let meter = level_bar(level, s.local_muted, joined, &k, "settings-mic-level");
     let threshold_slider = Slider::new("settings-threshold-slider", s.threshold as f32)
         .range(THRESHOLD_MIN as f32..=THRESHOLD_MAX as f32)
         .step(THRESHOLD_STEP as f32)
@@ -117,7 +119,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 .w_full()
                 .center_y()
                 .gap(12.0)
-                .child(mic_icon),
+                .child(mic_icon)
+                .child(meter),
         )
         .child(
             row()
@@ -294,6 +297,7 @@ mod tests {
             "settings-reset",
             "settings-mic",
             "settings-mic-icon",
+            "settings-mic-level",
             "settings-threshold-slider",
             "settings-threshold-value",
             "settings-update",
@@ -331,27 +335,34 @@ mod tests {
     }
 
     #[test]
-    fn mic_level_fill_reflects_local_level_and_is_zero_when_not_joined() {
-        // 未加入：填充为 0
+    fn mic_level_bar_reflects_local_level_and_is_zero_when_not_joined() {
+        // 未加入：电平条为空，麦克风为普通图标
         let rt = runtime(settings_state());
-        let fill = find_el(&rt, "settings-mic-icon-fill");
-        assert_eq!(fill.rect[3], 0.0, "未加入时麦克风填充应为 0");
+        let fill = find_el(&rt, "settings-mic-level-fill");
+        assert_eq!(fill.rect[2], 0.0, "未加入时电平条应为空");
+        assert!(has_key(&rt, "settings-mic-icon-mic"));
+        assert!(!has_key(&rt, "settings-mic-icon-slash"));
 
-        // 已加入且 level 0.5：填充高度约为 inner 16 * 0.5
+        // 已加入且 level 0.5：横向电平条宽度约为 72 * 0.5
         let mut s = settings_state();
         s.session = Some(crate::ui::state::fake_session());
         s.apply_snapshot(joined_snapshot(0.5));
         let rt = runtime(s);
-        let fill = find_el(&rt, "settings-mic-icon-fill");
-        assert!((fill.rect[3] - 8.0).abs() < 0.6, "填充高度应随本机电平变化：{}", fill.rect[3]);
+        let fill = find_el(&rt, "settings-mic-level-fill");
+        assert!(
+            (fill.rect[2] - 36.0).abs() < 0.6,
+            "电平条宽度应随本机电平变化：{}",
+            fill.rect[2]
+        );
 
-        // 静音时归零
+        // 静音时归零并切换为斜杠麦克风
         let mut s = settings_state();
         s.session = Some(crate::ui::state::fake_session());
         s.apply_snapshot(joined_snapshot(0.5));
         s.local_muted = true;
         let rt = runtime(s);
-        assert_eq!(find_el(&rt, "settings-mic-icon-fill").rect[3], 0.0);
+        assert_eq!(find_el(&rt, "settings-mic-level-fill").rect[2], 0.0);
+        assert!(has_key(&rt, "settings-mic-icon-slash"));
     }
 
     #[test]

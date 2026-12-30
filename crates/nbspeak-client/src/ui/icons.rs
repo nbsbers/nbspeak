@@ -3,7 +3,7 @@
 //! 静态图标路径来自 Lucide（ISC License，lucide-static v1.96.0）；
 //! 麦克风电平等动态控件在本地组合绘制。
 
-use rune::{Color, El, Icon, col, el, row};
+use rune::{Color, El, Icon, el, row};
 use rune_kit::{Kit, Palette};
 
 use crate::session::snapshot::ConnectionQuality;
@@ -31,6 +31,12 @@ pub static SPEAKER: Icon = Icon {
     name: "lucide-volume-2",
     view: 24.0,
     body: r#"<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 9a5 5 0 0 1 0 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static HEADPHONES: Icon = Icon {
+    name: "lucide-headphones",
+    view: 24.0,
+    body: r#"<path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 pub static EXIT: Icon = Icon {
@@ -176,34 +182,28 @@ pub fn signal_bars(
     bars_row
 }
 
-/// 麦克风图标内部填充高度占比（纯函数，供测试与视图共用）。
-pub fn mic_fill_height(level: f32, muted: bool, joined: bool, inner_height: f32) -> f32 {
+/// 麦克风电平静音/未加入时归零后的占比（0..=1）。
+pub fn level_fraction(level: f32, muted: bool, joined: bool) -> f32 {
     if muted || !joined {
         return 0.0;
     }
-    let level = if level.is_finite() {
+    if level.is_finite() {
         level.clamp(0.0, 1.0)
     } else {
         0.0
-    };
-    level * inner_height
+    }
 }
 
-/// 麦克风电平图标：图标内部从底部向上的填充高度占比表示本机电平。
-/// 静音时改用带覆盖斜杠的 Lucide mic-off 图标。
-pub fn mic_level_icon(level: f32, muted: bool, joined: bool, k: &Kit, key: &str) -> El {
+/// 普通麦克风/静音斜杠麦克风图标（Lucide mic / mic-off）。
+pub fn mic_state_icon(muted: bool, joined: bool, k: &Kit, key: &str) -> El {
     let c = &k.c;
-    const INNER_H: f32 = 16.0;
-    const CAPSULE_H: f32 = 20.0;
-    let fill_h = mic_fill_height(level, muted, joined, INNER_H);
-    let border_color = if muted {
+    let color = if muted {
         c.danger.fg
     } else if joined {
         c.text_base
     } else {
         c.text_faint
     };
-    let fill_color = if muted { c.warning.fg } else { c.bg_accent };
     let help_label = if muted {
         "已静音"
     } else if joined {
@@ -211,51 +211,43 @@ pub fn mic_level_icon(level: f32, muted: bool, joined: bool, k: &Kit, key: &str)
     } else {
         "麦克风（未加入）"
     };
-
-    if muted {
-        return el()
-            .key(key)
-            .size(20.0, 26.0)
-            .center()
-            .role("img")
-            .help(help_label)
-            .child(el().key(format!("{key}-fill")).size(0.0, 0.0).a11y_hidden())
-            .child(
-                rune::icon(&MIC_OFF, 22.0)
-                    .key(format!("{key}-slash"))
-                    .color(c.danger.fg),
-            );
-    }
-
-    let capsule = col()
-        .key(format!("{key}-capsule"))
-        .w(14.0)
-        .h(CAPSULE_H)
-        .radius(7.0)
-        .border(1.0, border_color)
-        .fill(c.layer_02)
-        .items_center()
-        .justify_end()
-        .px(1.0)
-        .py(1.0)
-        .child(
-            el().key(format!("{key}-fill"))
-                .w(12.0)
-                .h(fill_h)
-                .radius(5.0)
-                .fill(fill_color),
-        );
-
-    col()
+    let (icon, icon_key) = if muted {
+        (&MIC_OFF, format!("{key}-slash"))
+    } else {
+        (&MIC, format!("{key}-mic"))
+    };
+    el()
         .key(key)
-        .w(20.0)
-        .items_center()
-        .gap(1.0)
+        .size(20.0, 20.0)
+        .center()
         .role("img")
         .help(help_label)
-        .child(capsule)
-        .child(el().w(2.0).h(3.0).fill(border_color))
-        .child(el().w(8.0).h(1.5).radius(1.0).fill(border_color))
+        .child(rune::icon(icon, 20.0).key(icon_key).color(color))
+}
+
+/// 麦克风电平横向小条：宽度随电平占比变化，静音或未加入时为空。
+pub fn level_bar(level: f32, muted: bool, joined: bool, k: &Kit, key: &str) -> El {
+    const WIDTH: f32 = 72.0;
+    const HEIGHT: f32 = 5.0;
+    let c = &k.c;
+    let fill_w = level_fraction(level, muted, joined) * WIDTH;
+    el()
+        .key(key)
+        .w(WIDTH)
+        .h(HEIGHT)
+        .radius(HEIGHT * 0.5)
+        .fill(c.border_base)
+        .clip_rounded(HEIGHT * 0.5)
+        .role("img")
+        .help("麦克风电平")
+        .child(
+            el()
+                .key(format!("{key}-fill"))
+                .w(fill_w)
+                .h(HEIGHT)
+                .radius(HEIGHT * 0.5)
+                .fill(c.bg_accent),
+        )
 }
 
 /// 当前底栏/设置页电平（静音或未加入为 0）。
