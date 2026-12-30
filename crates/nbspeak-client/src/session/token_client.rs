@@ -1,15 +1,17 @@
-//! 令牌 HTTP 客户端：`POST <token_base>/token`，请求与连接超时各 5 秒。
-//! 错误信息可读且不含 token。
+//! 令牌 HTTP 客户端：`POST <token_base>/token`，Bearer 凭证 + `{channel_id}`。
+//! 请求与连接超时各 5 秒；错误信息可读且不含凭证。
 
 use serde::{Deserialize, Serialize};
 
-/// 请求与连接超时各 5 秒。
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenClientError {
     Network(String),
+    Unauthorized,
+    Forbidden,
+    NotFound,
     Server(String),
     InvalidResponse(String),
 }
@@ -18,6 +20,9 @@ impl TokenClientError {
     pub fn message(&self) -> &str {
         match self {
             TokenClientError::Network(m) => m,
+            TokenClientError::Unauthorized => "本机身份已失效",
+            TokenClientError::Forbidden => "无权限加入该频道",
+            TokenClientError::NotFound => "频道不存在",
             TokenClientError::Server(m) => m,
             TokenClientError::InvalidResponse(m) => m,
         }
@@ -33,8 +38,7 @@ pub struct ConnectInfo {
 
 #[derive(Debug, Serialize)]
 struct TokenRequestBody<'a> {
-    room: &'a str,
-    nickname: &'a str,
+    channel_id: &'a str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,24 +47,25 @@ struct TokenResponseBody {
     token: String,
 }
 
-/// 请求连接信息：`POST <token_base>/token`，body 已裁剪首尾空白。
-pub async fn fetch_token(token_base: &str, room: &str, nickname: &str) -> Result<ConnectInfo, TokenClientError> {
-    let room_trimmed = room.trim();
-    let nickname_trimmed = nickname.trim();
+/// 请求连接信息：`POST <token_base>/token`，Bearer 凭证，body `{channel_id}`。
+pub async fn fetch_token(
+    token_base: &str,
+    channel_id: &str,
+    bearer_token: &str,
+) -> Result<ConnectInfo, TokenClientError> {
+    let channel = channel_id.trim();
     let endpoint = format!("{}/token", token_base.trim_end_matches('/'));
 
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
-        .map_err(|e| TokenClientError::Network(format!("HTTP 客户端初始化失败：{e}")))?;
+        .map_err(|_| TokenClientError::Network("HTTP 客户端初始化失败".to_string()))?;
 
     let resp = client
         .post(&endpoint)
-        .json(&TokenRequestBody {
-            room: room_trimmed,
-            nickname: nickname_trimmed,
-        })
+        .header("authorization", format!("Bearer {bearer_token}"))
+        .json(&TokenRequestBody { channel_id: channel })
         .send()
         .await
         .map_err(|e| {
@@ -71,20 +76,22 @@ pub async fn fetch_token(token_base: &str, room: &str, nickname: &str) -> Result
             } else if e.is_connect() {
                 TokenClientError::Network(format!("无法连接 token 服务：{endpoint}"))
             } else {
-                TokenClientError::Network(format!("token 服务请求失败：{e}"))
+                TokenClientError::Network("token 服务请求失败".to_string())
             }
         })?;
 
     let status = resp.status();
     if !status.is_success() {
-        // 非 2xx：只带状态码，不回显响应体（避免把服务端细节当真）
-        return Err(TokenClientError::Server(format!(
-            "token 服务返回错误状态 {status}"
-        )));
+        return Err(match status.as_u16() {
+            401 => TokenClientError::Unauthorized,
+            403 => TokenClientError::Forbidden,
+            404 => TokenClientError::NotFound,
+            code => TokenClientError::Server(format!("token 服务返回错误状态 {code}")),
+        });
     }
 
-    let body: TokenResponseBody = resp.json().await.map_err(|e| {
-        TokenClientError::InvalidResponse(format!("token 服务响应不是合法 JSON：{e}"))
+    let body: TokenResponseBody = resp.json().await.map_err(|_| {
+        TokenClientError::InvalidResponse("token 服务响应不是合法 JSON".to_string())
     })?;
 
     if body.url.trim().is_empty() {
@@ -108,92 +115,116 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::mpsc;
 
-    /// 极简测试 HTTP 服务器：每个测试一个；`response` 为完整 HTTP 响应文本，
-    /// `delay` 为响应前延迟（超时测试用）。
-    fn spawn_test_server(response: &'static str, delay: Option<std::time::Duration>) -> String {
+    /// 极简测试 HTTP 服务器：读取请求并返回一次响应。
+    fn spawn_test_server(
+        response: &'static str,
+        delay: Option<std::time::Duration>,
+    ) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定测试服务器");
         let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            if let Some(stream) = listener.incoming().next() {
                 let mut stream = stream.expect("接受连接");
-                // 读完请求头（与 body），避免对端写阻塞
                 let mut buf = [0u8; 8192];
-                let _ = stream.read(&mut buf);
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
                 if let Some(d) = delay {
                     std::thread::sleep(d);
                 }
                 let _ = stream.write_all(response.as_bytes());
                 let _ = stream.flush();
-                break; // 每个测试只处理一次请求
             }
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), rx)
     }
 
-    async fn spawn_json_server(status_line: &'static str, body: &'static str) -> String {
+    fn spawn_json_server(status_line: &'static str, body: &'static str) -> String {
         let http = format!(
             "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             body.len(),
             body
         );
-        spawn_test_server(Box::leak(http.into_boxed_str()), None)
+        spawn_test_server(Box::leak(http.into_boxed_str()), None).0
     }
 
     #[tokio::test]
-    async fn success_returns_url_and_token() {
-        let base = spawn_json_server(
-            "HTTP/1.1 200 OK",
-            r#"{"url":"ws://192.168.1.20:7880","token":"aaa.bbb.ccc"}"#,
-        )
-        .await;
-        let info = fetch_token(&base, " 开黑一队 ", " 小明 ").await.expect("必须成功");
+    async fn success_returns_url_and_token_with_bearer_and_channel_body() {
+        let body = r#"{"url":"ws://192.168.1.20:7880","token":"aaa.bbb.ccc"}"#;
+        let http = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (base, rx) = spawn_test_server(Box::leak(http.into_boxed_str()), None);
+        let info = fetch_token(&base, "  ch-1 ", "device-token-123")
+            .await
+            .expect("必须成功");
         assert_eq!(info.url, "ws://192.168.1.20:7880");
         assert_eq!(info.token, "aaa.bbb.ccc");
+        let req = rx.recv().unwrap();
+        assert!(req.contains("Bearer device-token-123"), "请求必须携带 Bearer：{req}");
+        assert!(req.contains("\"channel_id\""), "请求体必须使用 channel_id：{req}");
+        assert!(!req.contains("nickname"));
+        let lower = req.to_ascii_lowercase();
+        let body_pos = lower.find("channel_id").unwrap();
+        assert!(req[body_pos..].contains("ch-1") || req.contains("\"ch-1\""));
     }
 
     #[tokio::test]
-    async fn server_error_status_is_reported() {
-        let base = spawn_json_server("HTTP/1.1 400 Bad Request", r#"{"error":"room 不能为空"}"#)
-            .await;
-        let err = fetch_token(&base, "r", "n").await.expect_err("400 必须报错");
-        match &err {
-            TokenClientError::Server(m) => assert!(m.contains("400"), "错误信息应包含状态码：{m}"),
-            other => panic!("应归类为 Server 错误，实际：{other:?}"),
+    async fn unauthorized_is_classified_without_leaking_token() {
+        let base = spawn_json_server("HTTP/1.1 401 Unauthorized", r#"{"error":"未认证"}"#);
+        let err = fetch_token(&base, "c", "secret-device-token").await.unwrap_err();
+        assert_eq!(err, TokenClientError::Unauthorized);
+        assert!(!err.message().contains("secret-device-token"));
+    }
+
+    #[tokio::test]
+    async fn forbidden_not_found_and_server_errors_are_classified() {
+        for (status, expected) in [
+            ("HTTP/1.1 403 Forbidden", TokenClientError::Forbidden),
+            ("HTTP/1.1 404 Not Found", TokenClientError::NotFound),
+        ] {
+            let base = spawn_json_server(status, r#"{"error":"e"}"#);
+            let err = fetch_token(&base, "c", "t").await.unwrap_err();
+            assert_eq!(err, expected, "状态 {status}");
         }
+        let base = spawn_json_server("HTTP/1.1 400 Bad Request", r#"{"error":"bad"}"#);
+        let err = fetch_token(&base, "c", "t").await.unwrap_err();
+        assert!(matches!(err, TokenClientError::Server(ref m) if m.contains("400")));
     }
 
     #[tokio::test]
-    async fn invalid_json_is_invalid_response() {
-        let base = spawn_json_server("HTTP/1.1 200 OK", "not json at all").await;
-        let err = fetch_token(&base, "r", "n").await.expect_err("必须报错");
-        assert!(matches!(err, TokenClientError::InvalidResponse(_)), "实际：{err:?}");
-    }
-
-    #[tokio::test]
-    async fn missing_fields_are_invalid_response() {
-        let base = spawn_json_server("HTTP/1.1 200 OK", r#"{"room":"r"}"#).await;
-        let err = fetch_token(&base, "r", "n").await.expect_err("缺少 token 必须报错");
-        assert!(matches!(err, TokenClientError::InvalidResponse(_)));
-    }
-
-    #[tokio::test]
-    async fn empty_url_is_invalid_response() {
-        let base = spawn_json_server("HTTP/1.1 200 OK", r#"{"url":"","token":"t"}"#).await;
-        let err = fetch_token(&base, "r", "n").await.expect_err("空 url 必须报错");
-        assert!(matches!(err, TokenClientError::InvalidResponse(ref m) if m.contains("url")));
+    async fn invalid_json_and_missing_fields_are_invalid_response() {
+        let base = spawn_json_server("HTTP/1.1 200 OK", "not json");
+        assert!(matches!(
+            fetch_token(&base, "c", "t").await.unwrap_err(),
+            TokenClientError::InvalidResponse(_)
+        ));
+        let base = spawn_json_server("HTTP/1.1 200 OK", r#"{"room":"r"}"#);
+        assert!(matches!(
+            fetch_token(&base, "c", "t").await.unwrap_err(),
+            TokenClientError::InvalidResponse(_)
+        ));
+        let base = spawn_json_server("HTTP/1.1 200 OK", r#"{"url":"","token":"t"}"#);
+        assert!(matches!(
+            fetch_token(&base, "c", "t").await.unwrap_err(),
+            TokenClientError::InvalidResponse(ref m) if m.contains("url")
+        ));
     }
 
     #[tokio::test]
     async fn timeout_is_network_error() {
-        let base = spawn_test_server(
+        let (base, _rx) = spawn_test_server(
             "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
             Some(std::time::Duration::from_secs(8)),
         );
         let started = std::time::Instant::now();
-        let err = fetch_token(&base, "r", "n").await.expect_err("必须超时");
+        let err = fetch_token(&base, "c", "t").await.unwrap_err();
         let elapsed = started.elapsed();
-        assert!(matches!(err, TokenClientError::Network(ref m) if m.contains("超时")), "实际：{err:?}");
+        assert!(matches!(err, TokenClientError::Network(ref m) if m.contains("超时")));
         assert!(
             elapsed >= std::time::Duration::from_secs(4) && elapsed < std::time::Duration::from_secs(7),
             "超时应发生在 5s 附近，实际 {elapsed:?}"
@@ -201,24 +232,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreachable_server_is_network_error() {
-        // 端口 1 上几乎不可能有 HTTP 服务
-        let err = fetch_token("http://127.0.0.1:1", "r", "n").await.expect_err("必须报错");
-        assert!(matches!(err, TokenClientError::Network(_)), "实际：{err:?}");
-        assert!(
-            !err.message().contains("Bearer"),
-            "错误信息不得包含令牌内容"
-        );
-    }
-
-    #[tokio::test]
-    async fn error_messages_never_contain_token_value() {
-        let base = spawn_json_server("HTTP/1.1 200 OK", r#"{"url":"u","token":"SECRET-TOKEN-VALUE"}"#)
-            .await;
-        // 成功路径之外，构造一个"字段校验失败"的场景：token 为空
-        let base2 = spawn_json_server("HTTP/1.1 200 OK", r#"{"url":"u","token":""}"#).await;
-        let err = fetch_token(&base2, "r", "n").await.expect_err("必须报错");
-        assert!(!err.message().contains("SECRET-TOKEN-VALUE"));
-        let _ = base;
+    async fn unreachable_server_is_network_error_without_token() {
+        let err = fetch_token("http://127.0.0.1:1", "c", "secret").await.unwrap_err();
+        assert!(matches!(err, TokenClientError::Network(_)));
+        assert!(!err.message().contains("secret"));
+        assert!(!err.message().contains("Bearer"));
     }
 }

@@ -1,7 +1,13 @@
-//! nbspeak-server：LiveKit 房间令牌签发服务。
+//! nbspeak-server：设备身份、域/频道与 LiveKit 房间令牌服务。
 
 mod config;
+mod db;
+mod domains;
 mod http;
+mod identity;
+mod permissions;
+mod presence;
+mod ratelimit;
 mod token;
 
 fn main() {

@@ -10,10 +10,11 @@ use crate::session::runner::{EndReason, SessionEvent};
 use crate::ui::close_flow::{CLOSE_TIMEOUT, CloseDecision};
 use crate::ui::state::UiState;
 
-/// 把 Ended 原因转为加入页展示的可读文本。
+/// 把 Ended 原因转为简短提示文本。
 pub fn end_reason_text(reason: &EndReason) -> String {
     match reason {
-        EndReason::Left => "已离开房间".to_string(),
+        EndReason::Left => "已离开频道".to_string(),
+        EndReason::Unauthorized => "本机身份已失效".to_string(),
         EndReason::TokenFailed(message)
         | EndReason::ConnectFailed(message)
         | EndReason::Disconnected(message) => message.clone(),
@@ -36,7 +37,6 @@ pub(crate) fn spawn_session_bridge(events: Receiver<SessionEvent>, app: AppHandl
                     });
                 }
                 Err(_) => {
-                    // 事件通道意外关闭：若仍有活动会话，按最终断开复位。
                     app.update(|s, tx| {
                         if s.session.is_some() {
                             let ended = s.apply_session_event(SessionEvent::Ended(
@@ -84,6 +84,7 @@ pub fn on_close_request(s: &mut UiState, _tx: &mut Tx) -> CloseResponse {
 /// `on_close`：窗口真正关闭时回收会话线程（若仍在）。
 pub fn on_close(s: &mut UiState, _tx: &mut Tx) {
     if let Some(mut session) = s.session.take() {
+        let _ = session.leave();
         let _ = session.wait_joined(Duration::from_millis(500));
         let _ = session.join();
     }
@@ -92,22 +93,19 @@ pub fn on_close(s: &mut UiState, _tx: &mut Tx) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    use crate::session::runner::SessionEvent;
-    use crate::session::runner::SessionHandle;
+    use crate::session::runner::{SessionEvent, SessionHandle, SessionOptions};
     use crate::session::snapshot::{
-        RoomEvent, apply_event, empty_state, snapshot as build_snapshot,
+        ConnectionState, RoomEvent, RoomSnapshot, apply_event, empty_state,
+        snapshot as build_snapshot,
     };
-    use crate::session::snapshot::RoomSnapshot;
-    use crate::ui::state::Page;
+    use crate::ui::state::{Page, member, snapshot as state_snapshot};
 
-    fn snapshot_with(room: &str, local: &str, remote: &[(&str, &str)]) -> RoomSnapshot {
-        let mut state = empty_state(room);
+    fn snapshot_with(channel: &str, local: &str, remote: &[(&str, &str)]) -> RoomSnapshot {
+        let mut state = empty_state(channel);
         state = apply_event(
             &state,
             &RoomEvent::LocalEntered {
-                identity: "local-1".into(),
+                identity: "u1".into(),
                 name: local.into(),
             },
         );
@@ -123,215 +121,162 @@ mod tests {
         build_snapshot(&state)
     }
 
-    fn form_state() -> UiState {
+    fn main_state() -> UiState {
         let mut s = UiState::default();
-        s.set_room("开黑一队");
-        s.set_nickname("小明");
+        s.page = Page::Main;
+        s.user_id = Some("u1".into());
+        s.token = Some("tok".into());
+        s.nickname = "小明".into();
+        s.session_channel_id = Some("c1".into());
         s
     }
 
-    /// 可控事件源：直接喂会话事件（不经真实会话线程）。
-    fn feed(s: &mut UiState, event: SessionEvent) -> bool {
-        s.apply_session_event(event)
+    fn fake_session() -> SessionHandle {
+        SessionHandle::try_spawn(SessionOptions::new(
+            "http://127.0.0.1:1",
+            "c1",
+            "tok",
+        ))
+        .expect("启动会话线程")
     }
 
     #[test]
-    fn ui_flow_join_success_enters_room_page() {
-        let mut s = form_state();
-        assert!(s.submit().is_some(), "校验通过后进入加入中");
-        assert!(s.joining);
-        assert_eq!(s.page, Page::Join);
-
-        let ended = feed(&mut s, SessionEvent::Entered(snapshot_with("开黑一队", "小明", &[])));
-        assert!(!ended);
-        assert_eq!(s.page, Page::Room);
-        assert!(!s.joining);
-        assert_eq!(s.snapshot().unwrap().room, "开黑一队");
-        assert_eq!(s.members().len(), 1);
-        assert!(s.ended_reason.is_none());
-
-        // 后续快照刷新（成员加入）
-        feed(
-            &mut s,
-            SessionEvent::Snapshot(snapshot_with("开黑一队", "小明", &[("r1", "阿强")])),
-        );
+    fn entered_and_snapshot_stay_on_main_page() {
+        let mut s = main_state();
+        s.session = Some(fake_session());
+        assert!(!s.apply_session_event(SessionEvent::Entered(snapshot_with(
+            "c1",
+            "小明",
+            &[],
+        ))));
+        assert_eq!(s.page, Page::Main);
+        assert!(s.is_joined());
+        assert_eq!(s.joined_channel_id.as_deref(), Some("c1"));
+        s.apply_session_event(SessionEvent::Snapshot(snapshot_with(
+            "c1",
+            "小明",
+            &[("u2", "阿强")],
+        )));
         assert_eq!(s.members().len(), 2);
-        assert_eq!(s.page, Page::Room);
+        assert_eq!(s.page, Page::Main);
     }
 
     #[test]
-    fn ui_flow_token_failure_returns_to_join_page_and_allows_retry() {
-        let mut s = form_state();
-        s.submit();
-        let ended = feed(
-            &mut s,
-            SessionEvent::Ended(EndReason::TokenFailed("无法连接 token 服务".into())),
-        );
+    fn token_failure_stays_on_main_and_shows_reason() {
+        let mut s = main_state();
+        s.session = Some(fake_session());
+        s.joining_channel_id = Some("c1".into());
+        let ended = s.apply_session_event(SessionEvent::Ended(EndReason::TokenFailed(
+            "无法连接 token 服务".into(),
+        )));
         assert!(ended);
-        assert_eq!(s.page, Page::Join);
-        assert!(!s.joining);
+        assert_eq!(s.page, Page::Main);
+        assert!(!s.is_joining());
         assert!(s.snapshot().is_none());
-        assert_eq!(
-            s.ended_reason.as_deref(),
-            Some("无法连接 token 服务"),
-            "加入页显示可读失败原因"
-        );
-
-        // 失败后可再次加入
-        assert!(s.submit().is_some());
-        assert!(s.joining);
-        feed(&mut s, SessionEvent::Entered(snapshot_with("开黑一队", "小明", &[])));
-        assert_eq!(s.page, Page::Room);
-        assert!(s.ended_reason.is_none());
+        assert_eq!(s.ended_reason.as_deref(), Some("无法连接 token 服务"));
+        assert!(s.session.is_none());
     }
 
     #[test]
-    fn ui_flow_connect_failure_returns_to_join_page() {
-        let mut s = form_state();
-        s.submit();
-        let ended = feed(
-            &mut s,
-            SessionEvent::Ended(EndReason::ConnectFailed("连接房间失败：超时".into())),
-        );
-        assert!(ended);
-        assert_eq!(s.page, Page::Join);
-        assert!(!s.joining);
+    fn connect_failure_and_disconnect_stay_on_main_with_reason() {
+        let mut s = main_state();
+        s.session = Some(fake_session());
+        s.joining_channel_id = Some("c1".into());
+        s.apply_session_event(SessionEvent::Ended(EndReason::ConnectFailed(
+            "连接房间失败：超时".into(),
+        )));
+        assert_eq!(s.page, Page::Main);
         assert!(s.ended_reason.as_deref().unwrap().contains("连接房间失败"));
-        // 仍可重新提交
-        assert!(s.submit().is_some());
-    }
 
-    #[test]
-    fn ui_flow_leave_returns_to_join_and_clears_room_view() {
-        let mut s = form_state();
-        s.submit();
-        feed(
-            &mut s,
-            SessionEvent::Entered(snapshot_with("开黑一队", "小明", &[("r1", "阿强")])),
-        );
-        feed(
-            &mut s,
-            SessionEvent::Warning("降噪不可用：已回退为原始麦克风音频".into()),
-        );
-        assert_eq!(s.page, Page::Room);
-        assert!(!s.warnings.is_empty());
-
-        let ended = feed(&mut s, SessionEvent::Ended(EndReason::Left));
-        assert!(ended);
-        assert_eq!(s.page, Page::Join);
-        assert!(s.snapshot().is_none(), "房间视图清空");
-        assert!(s.warnings.is_empty(), "房间警告清空");
-        assert_eq!(s.ended_reason.as_deref(), Some("已离开房间"));
-
-        // 重新加入
-        assert!(s.submit().is_some());
-        feed(&mut s, SessionEvent::Entered(snapshot_with("开黑一队", "小明", &[])));
-        assert_eq!(s.page, Page::Room);
-        assert!(s.ended_reason.is_none());
-    }
-
-    #[test]
-    fn ui_flow_final_disconnect_returns_to_join_with_reason() {
-        let mut s = form_state();
-        s.submit();
-        feed(&mut s, SessionEvent::Entered(snapshot_with("开黑一队", "小明", &[])));
-        let ended = feed(
-            &mut s,
-            SessionEvent::Ended(EndReason::Disconnected("连接已断开：信令连接意外关闭".into())),
-        );
-        assert!(ended);
-        assert_eq!(s.page, Page::Join);
+        let mut s = main_state();
+        s.apply_snapshot(state_snapshot(
+            "c1",
+            ConnectionState::Connected,
+            vec![member("u1", "小明", true, false, false)],
+        ));
+        s.session = Some(fake_session());
+        s.apply_session_event(SessionEvent::Ended(EndReason::Disconnected(
+            "连接已断开：信令连接意外关闭".into(),
+        )));
+        assert_eq!(s.page, Page::Main);
         assert!(s.snapshot().is_none());
         assert!(s.ended_reason.as_deref().unwrap().contains("连接已断开"));
     }
 
     #[test]
-    fn ui_flow_warning_persists_across_snapshots() {
-        let mut s = form_state();
-        s.submit();
-        feed(&mut s, SessionEvent::Entered(snapshot_with("开黑一队", "小明", &[])));
-        assert!(!feed(&mut s, SessionEvent::Warning("麦克风不可用：无法采集本机语音".into())));
-        feed(
-            &mut s,
-            SessionEvent::Snapshot(snapshot_with("开黑一队", "小明", &[("r1", "阿强")])),
-        );
+    fn leave_clears_voice_and_keeps_main_page() {
+        let mut s = main_state();
+        s.session = Some(fake_session());
+        s.apply_session_event(SessionEvent::Entered(snapshot_with(
+            "c1",
+            "小明",
+            &[("u2", "阿强")],
+        )));
+        assert!(s.is_joined());
+        s.leave_voice();
+        s.apply_session_event(SessionEvent::Ended(EndReason::Left));
+        assert_eq!(s.page, Page::Main);
+        assert!(!s.is_joined());
+        assert!(s.snapshot().is_none());
+        assert_eq!(s.master_volume, 100);
+    }
+
+    #[test]
+    fn warnings_persist_across_snapshots() {
+        let mut s = main_state();
+        s.session = Some(fake_session());
+        s.apply_session_event(SessionEvent::Entered(snapshot_with("c1", "小明", &[])));
+        s.apply_session_event(SessionEvent::Warning("麦克风不可用：无法采集".into()));
+        s.apply_session_event(SessionEvent::Snapshot(snapshot_with(
+            "c1",
+            "小明",
+            &[("u2", "阿强")],
+        )));
         assert!(s.warnings.iter().any(|w| w.contains("麦克风不可用")));
     }
 
-    fn fake_session() -> SessionHandle {
-        // 指向不可达的 token 服务：会话线程很快以 Ended 结束，但原子量仍可用于验证立即写入
-        SessionHandle::try_spawn("http://127.0.0.1:1", "测试房间", "测试者").expect("启动会话线程")
-    }
-
     #[test]
-    fn ui_flow_threshold_slider_writes_session_atomic_directly() {
-        let mut s = form_state();
+    fn threshold_and_mute_write_session_atoms_immediately() {
+        let mut s = main_state();
         s.session = Some(fake_session());
+        s.apply_snapshot(state_snapshot(
+            "c1",
+            ConnectionState::Connected,
+            vec![member("u1", "小明", true, false, false)],
+        ));
         s.apply_threshold(-30);
         assert_eq!(s.threshold, -30);
-        assert_eq!(s.session.as_ref().unwrap().threshold_db(), -30, "滑块直接写门限原子量");
-        // 越界值被夹取后再写入原子量
+        assert_eq!(s.session.as_ref().unwrap().threshold_db(), -30);
         s.apply_threshold(-999);
         assert_eq!(s.threshold, -60);
         assert_eq!(s.session.as_ref().unwrap().threshold_db(), -60);
-    }
-
-    #[test]
-    fn ui_flow_mute_toggle_writes_atomic_immediately_and_sends_command() {
-        let mut s = form_state();
-        let handle = fake_session();
-        s.session = Some(handle);
         assert!(s.toggle_muted_with_session());
-        assert!(s.local_muted, "UI 立即显示已静音");
-        assert!(
-            s.session.as_ref().unwrap().is_muted(),
-            "静音控件立即写原子量"
-        );
-        assert!(s.session.as_ref().unwrap().commands.is_closed() || true);
+        assert!(s.local_muted);
+        assert!(s.session.as_ref().unwrap().is_muted());
         assert!(!s.toggle_muted_with_session());
         assert!(!s.local_muted);
-        assert!(!s.session.as_ref().unwrap().is_muted());
     }
 
     #[test]
-    fn ui_flow_leave_with_session_waits_for_ended_then_returns() {
-        let mut s = form_state();
-        s.submit();
-        feed(&mut s, SessionEvent::Entered(snapshot_with("开黑一队", "小明", &[])));
-        s.session = Some(fake_session());
-        s.leave_with_session();
-        // 有会话时等待 Ended 事件再回加入页
-        assert_eq!(s.page, Page::Room);
-        feed(&mut s, SessionEvent::Ended(EndReason::Left));
-        assert_eq!(s.page, Page::Join);
-
-        // 无会话时离开立即回加入页
-        let mut s2 = form_state();
-        s2.submit();
-        feed(&mut s2, SessionEvent::Entered(snapshot_with("开黑一队", "小明", &[])));
-        s2.leave_with_session();
-        assert_eq!(s2.page, Page::Join);
-    }
-
-    #[test]
-    fn ui_flow_submit_and_leave_blocked_while_closing() {
-        let mut s = form_state();
-        s.close_flow
-            .on_close_requested(Instant::now(), true);
+    fn closing_blocks_join_and_leave() {
+        let mut s = main_state();
+        s.close_flow.on_close_requested(Instant::now(), true);
         assert!(s.is_closing());
-        // 清理期间重复触发加入/离开必须被忽略
-        s.submit_and_start();
-        assert!(!s.joining, "清理期间不得启动新会话");
+        s.join_channel("c1");
+        assert!(!s.is_joining());
         assert!(s.session.is_none());
-        let page_before = s.page;
-        s.leave_with_session();
-        assert_eq!(s.page, page_before);
+        let before = s.page;
+        s.leave_voice();
+        assert_eq!(s.page, before);
     }
 
-    /// 真实会话句柄的加入失败路径：令牌不可达 → Ended(TokenFailed) 由桥接层回写。
     #[test]
-    fn ui_flow_real_session_token_failure_ends_cleanly() {
-        let handle = SessionHandle::spawn("http://127.0.0.1:1", "房间", "昵称");
+    fn real_session_token_failure_ends_cleanly() {
+        let handle = SessionHandle::spawn(SessionOptions::new(
+            "http://127.0.0.1:1",
+            "c1",
+            "tok",
+        ));
         let reason = loop {
             match handle.recv_event_timeout(Duration::from_secs(15)) {
                 Ok(SessionEvent::Ended(reason)) => break reason,
@@ -339,11 +284,12 @@ mod tests {
                 Err(err) => panic!("等待 Ended 失败：{err:?}"),
             }
         };
-        let mut s = form_state();
-        s.joining = true;
-        feed(&mut s, SessionEvent::Ended(reason));
-        assert_eq!(s.page, Page::Join);
-        assert!(!s.joining);
+        let mut s = main_state();
+        s.session = Some(fake_session());
+        s.joining_channel_id = Some("c1".into());
+        s.apply_session_event(SessionEvent::Ended(reason));
+        assert_eq!(s.page, Page::Main);
+        assert!(!s.is_joining());
         assert!(s.ended_reason.is_some());
     }
 }

@@ -1,5 +1,7 @@
 //! nbspeak-client 库。
 
+pub mod api;
+
 pub mod audio {
     pub mod capture;
     pub mod mic;
@@ -7,7 +9,13 @@ pub mod audio {
     pub mod resample;
 }
 
+pub mod audio_prefs;
+
+pub mod clipboard;
+
 pub mod gigaedge;
+
+pub mod identity_store;
 
 pub mod session {
     pub mod mic_link;

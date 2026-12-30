@@ -1,23 +1,57 @@
-//! UI 状态与纯更新逻辑。
-//!
-//! 本模块不依赖 Rune 运行时：所有字段更新、校验、快照应用、警告集合、门限、
-//! 静音与电平调整都是可直接单元测试的确定性方法。视图层只读取 [`UiState`]。
-//!
-//! 表单字段使用 [`rune::TextEdit`] 作为唯一事实来源（`.text: String`），
-//! 这样 `TextInput::on_edit` 可以直接借用字段而不需要在两处同步字符串。
+//! UI 状态与纯更新逻辑（三页：身份设置、双栏主页、设置页）。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rune::{AppHandle, TextEdit};
 
-use crate::session::runner::{SessionEvent, SessionHandle};
-use crate::session::snapshot::{ConnectionState, Member, RoomSnapshot};
+use crate::api::{
+    ApiClient, ApiError, ChannelDetail, ChannelInfo, CreatedDomain, DomainDetail, DomainSummary,
+    Profile, RegisteredIdentity,
+};
+use crate::audio_prefs::AudioPrefs;
+use crate::clipboard::{Clipboard, MemoryClipboard};
+use crate::identity_store::{
+    IdentityStore, LocalIdentityStore, StoredIdentity,
+};
+use crate::session::runner::{EndReason, SessionEvent, SessionHandle, SessionOptions};
+use crate::session::snapshot::{
+    ConnectionQuality, ConnectionState, Member, RoomSnapshot,
+};
 use crate::ui::close_flow::CloseFlow;
 use crate::update::{self, UpdateEvent, UpdateStatus};
 
-/// token 服务地址开发默认值。
 pub const DEFAULT_TOKEN_URL: &str = "http://127.0.0.1:8787";
+pub const NICKNAME_MIN_LEN: usize = 1;
+pub const NICKNAME_MAX_LEN: usize = 24;
+pub const DOMAIN_NAME_MAX_LEN: usize = 32;
+pub const CHANNEL_NAME_MAX_LEN: usize = 32;
 
-/// 内置 token 服务地址（加入页不显示输入框）：
-/// 运行时环境变量 `NBSPEAK_TOKEN_URL` > 编译期注入的 `NBSPEAK_TOKEN_URL`（发布构建）> [`DEFAULT_TOKEN_URL`]。
+pub const THRESHOLD_MIN: i32 = -60;
+pub const THRESHOLD_MAX: i32 = -20;
+pub const THRESHOLD_STEP: i32 = 1;
+pub const THRESHOLD_DEFAULT: i32 = -40;
+
+pub const MASTER_VOLUME_DEFAULT: u8 = 100;
+pub const MASTER_VOLUME_STEP: u8 = 5;
+pub const MEMBER_VOLUME_DEFAULT: u8 = 100;
+pub const MEMBER_VOLUME_STEP: u8 = 10;
+pub const MEMBER_VOLUME_MAX: u8 = 200;
+
+/// 复制反馈显示时长。
+pub const COPIED_FEEDBACK: Duration = Duration::from_secs(2);
+
+/// 主页面轮询间隔。
+pub const POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+pub use crate::session::notices::{
+    WARN_DENOISE_UNAVAILABLE, WARN_MIC_UNAVAILABLE, WARN_OUTPUT_UNAVAILABLE, WARN_RECONNECTING,
+};
+
 pub fn default_token_url() -> String {
     if let Ok(value) = std::env::var("NBSPEAK_TOKEN_URL") {
         let trimmed = value.trim();
@@ -31,131 +65,7 @@ pub fn default_token_url() -> String {
         .unwrap_or(DEFAULT_TOKEN_URL)
         .to_string()
 }
-/// 房间名最小长度（去除首尾空白后，按 Unicode 标量计数）。
-pub const ROOM_MIN_LEN: usize = 1;
-/// 房间名最大长度（与服务端 `MAX_ROOM_LEN` 一致）。
-pub const ROOM_MAX_LEN: usize = 32;
-/// 昵称最小长度（去除首尾空白后，按 Unicode 标量计数）。
-pub const NICKNAME_MIN_LEN: usize = 1;
-/// 昵称最大长度（与服务端 `MAX_NICKNAME_LEN` 一致）。
-pub const NICKNAME_MAX_LEN: usize = 24;
 
-/// 噪声门限下限（dBFS）。
-pub const THRESHOLD_MIN: i32 = -60;
-/// 噪声门限上限（dBFS）。
-pub const THRESHOLD_MAX: i32 = -20;
-/// 噪声门限滑块步长（dBFS）。
-pub const THRESHOLD_STEP: i32 = 1;
-/// 噪声门限默认值（dBFS）。
-pub const THRESHOLD_DEFAULT: i32 = -40;
-
-pub use crate::session::notices::{
-    WARN_DENOISE_UNAVAILABLE, WARN_MIC_UNAVAILABLE, WARN_OUTPUT_UNAVAILABLE, WARN_RECONNECTING,
-};
-
-/// 当前页面。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Page {
-    /// 加入页。
-    #[default]
-    Join,
-    /// 房间页。
-    Room,
-}
-
-/// 表单字段标识（用于字段级错误定位）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Field {
-    TokenUrl,
-    Room,
-    Nickname,
-}
-
-impl Field {
-    /// 全部字段（固定顺序）。
-    pub const ALL: [Field; 3] = [Field::TokenUrl, Field::Room, Field::Nickname];
-}
-
-/// 加入页字段错误（每字段最多一条可读中文提示）。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FieldErrors {
-    pub token_url: Option<String>,
-    pub room: Option<String>,
-    pub nickname: Option<String>,
-}
-
-impl FieldErrors {
-    /// 是否没有任何字段错误。
-    pub fn is_empty(&self) -> bool {
-        self.token_url.is_none() && self.room.is_none() && self.nickname.is_none()
-    }
-
-    /// 读取某个字段的错误。
-    pub fn get(&self, field: Field) -> Option<&str> {
-        match field {
-            Field::TokenUrl => self.token_url.as_deref(),
-            Field::Room => self.room.as_deref(),
-            Field::Nickname => self.nickname.as_deref(),
-        }
-    }
-
-    fn set(&mut self, field: Field, error: Option<String>) {
-        match field {
-            Field::TokenUrl => self.token_url = error,
-            Field::Room => self.room = error,
-            Field::Nickname => self.nickname = error,
-        }
-    }
-
-    /// 清空全部字段错误。
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
-
-/// 校验通过、已裁剪首尾空白的加入请求（6.3 会话接线直接消费）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JoinRequest {
-    /// 裁剪后的 token 服务地址（如 `http://127.0.0.1:8787`）。
-    pub token_base: String,
-    /// 裁剪后的房间名。
-    pub room: String,
-    /// 裁剪后的昵称。
-    pub nickname: String,
-}
-
-/// 校验 token 服务地址：裁剪首尾空白后必须是能解析、协议为 http/https 且带主机名的 URL。
-pub fn validate_token_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("请填写 token 服务地址".to_string());
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| "token 服务地址需为合法的 http:// 或 https:// URL".to_string())?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        _ => return Err("token 服务地址只支持 http:// 或 https://".to_string()),
-    }
-    if parsed.host_str().map(str::is_empty).unwrap_or(true) {
-        return Err("token 服务地址缺少主机名".to_string());
-    }
-    Ok(trimmed.to_string())
-}
-
-/// 校验房间名：裁剪首尾空白后按 Unicode 标量计数，长度 1–32。
-pub fn validate_room(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let len = trimmed.chars().count();
-    if len < ROOM_MIN_LEN {
-        return Err("房间名不能为空".to_string());
-    }
-    if len > ROOM_MAX_LEN {
-        return Err(format!("房间名不能超过 {ROOM_MAX_LEN} 个字符"));
-    }
-    Ok(trimmed.to_string())
-}
-
-/// 校验昵称：裁剪首尾空白后按 Unicode 标量计数，长度 1–24。
 pub fn validate_nickname(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let len = trimmed.chars().count();
@@ -168,250 +78,1441 @@ pub fn validate_nickname(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+pub fn validate_domain_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let len = trimmed.chars().count();
+    if len == 0 {
+        return Err("域名不能为空".to_string());
+    }
+    if len > DOMAIN_NAME_MAX_LEN {
+        return Err(format!("域名不能超过 {DOMAIN_NAME_MAX_LEN} 个字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_channel_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let len = trimmed.chars().count();
+    if len == 0 {
+        return Err("频道名不能为空".to_string());
+    }
+    if len > CHANNEL_NAME_MAX_LEN {
+        return Err(format!("频道名不能超过 {CHANNEL_NAME_MAX_LEN} 个字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 域名首字符（Unicode 大写），用于左栏域头像。
+pub fn domain_avatar_char(name: &str) -> String {
+    let trimmed = name.trim();
+    match trimmed.chars().next() {
+        Some(ch) => ch.to_uppercase().collect(),
+        None => "?".to_string(),
+    }
+}
+
+/// 当前页面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    /// 身份设置页。
+    #[default]
+    IdentitySetup,
+    /// 双栏主页面。
+    Main,
+    /// 设置页。
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuTarget {
+    Domain(String),
+    Channel(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    DeleteChannel { channel_id: String, name: String },
+    DeleteDomain { domain_id: String, name: String },
+    LeaveDomain { domain_id: String, name: String },
+    RotateInvite { domain_id: String, name: String },
+    ResetIdentity,
+}
+
+pub enum ModalState {
+    AddDomain {
+        name: TextEdit,
+        invite: TextEdit,
+        error: Option<String>,
+        submitting: bool,
+    },
+    CreateChannel {
+        domain_id: String,
+        name: TextEdit,
+        error: Option<String>,
+        submitting: bool,
+    },
+    RenameDomain {
+        domain_id: String,
+        name: TextEdit,
+        error: Option<String>,
+        submitting: bool,
+    },
+    RenameChannel {
+        channel_id: String,
+        name: TextEdit,
+        error: Option<String>,
+        submitting: bool,
+    },
+    Confirm {
+        action: ConfirmAction,
+        error: Option<String>,
+        submitting: bool,
+    },
+}
+
+impl ModalState {
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            ModalState::AddDomain { error, .. }
+            | ModalState::CreateChannel { error, .. }
+            | ModalState::RenameDomain { error, .. }
+            | ModalState::RenameChannel { error, .. }
+            | ModalState::Confirm { error, .. } => error.as_deref(),
+        }
+    }
+
+    pub fn submitting(&self) -> bool {
+        match self {
+            ModalState::AddDomain { submitting, .. }
+            | ModalState::CreateChannel { submitting, .. }
+            | ModalState::RenameDomain { submitting, .. }
+            | ModalState::RenameChannel { submitting, .. }
+            | ModalState::Confirm { submitting, .. } => *submitting,
+        }
+    }
+
+    fn set_error(&mut self, message: Option<String>) {
+        match self {
+            ModalState::AddDomain { error, submitting, .. }
+            | ModalState::CreateChannel { error, submitting, .. }
+            | ModalState::RenameDomain { error, submitting, .. }
+            | ModalState::RenameChannel { error, submitting, .. }
+            | ModalState::Confirm { error, submitting, .. } => {
+                *error = message;
+                *submitting = false;
+            }
+        }
+    }
+}
+
 /// 整个 UI 的状态。
 pub struct UiState {
-    /// 当前页面（默认加入页）。
     pub page: Page,
-    /// token 服务地址（内置，不在加入页显示）。
-    pub token_url: TextEdit,
-    /// 房间名输入框内容。
-    pub room: TextEdit,
-    /// 昵称输入框内容。
-    pub nickname: TextEdit,
-    /// 最近一次提交校验产生的字段错误。
-    pub errors: FieldErrors,
-    /// 是否正在加入中（禁用加入按钮）。
-    pub joining: bool,
-    /// 最近一次会话快照（加入房间后由会话层推送）。
-    pub snapshot: Option<RoomSnapshot>,
-    /// 本机噪声门限（dBFS，范围 [`THRESHOLD_MIN`]..=[`THRESHOLD_MAX`]，默认 -40）。
-    pub threshold: i32,
-    /// 本机麦克风是否静音（控制按钮显示“已静音”）。
-    pub local_muted: bool,
-    /// 本机实时电平（0.0..=1.0，供电平表显示）。
-    pub level: f32,
-    /// 警告集合（降噪/麦克风/输出设备不可用等，可同时多条；重连中由快照派生）。
-    pub warnings: Vec<String>,
-    /// 最近一次会话 Ended 的原因（下次进入加入页时展示）。
+    pub token_base: String,
+    pub identity_store: Option<Box<dyn IdentityStore>>,
+    pub clipboard: Box<dyn Clipboard>,
+    pub prefs_root: Option<PathBuf>,
+    // 身份
+    pub user_id: Option<String>,
+    pub token: Option<String>,
+    pub nickname: String,
+    pub identity_input: TextEdit,
+    pub identity_error: Option<String>,
+    pub identity_submitting: bool,
+    // 主页
+    pub domains: Vec<DomainSummary>,
+    pub selected_domain_id: Option<String>,
+    pub detail: Option<DomainDetail>,
+    pub domains_loading: bool,
+    pub detail_loading: bool,
+    pub main_error: Option<String>,
     pub ended_reason: Option<String>,
-    /// 当前会话句柄（存在即会话活动）。
+    pub menu: Option<MenuTarget>,
+    pub modal: Option<ModalState>,
+    // 语音
+    pub joined_channel_id: Option<String>,
+    pub joining_channel_id: Option<String>,
+    pub pending_join_channel: Option<String>,
+    pub session_channel_id: Option<String>,
+    pub snapshot: Option<RoomSnapshot>,
+    pub threshold: i32,
+    pub local_muted: bool,
+    pub level: f32,
+    pub warnings: Vec<String>,
     pub session: Option<SessionHandle>,
-    /// Rune 应用句柄（桥接线程经 `AppHandle::update` 回写状态）。
+    // 音量
+    pub master_volume: u8,
+    pub member_volumes: BTreeMap<String, u8>,
+    pub volume_panel_member: Option<String>,
+    // 设置页
+    pub settings_nickname: TextEdit,
+    pub settings_error: Option<String>,
+    pub settings_saving: bool,
+    pub settings_status: Option<String>,
+    // 反馈/桥接
+    pub copied_until: Option<Instant>,
+    pub last_copied: Option<String>,
     pub app_handle: Option<AppHandle<UiState>>,
-    /// 关闭窗口时的延迟关闭状态机。
     pub close_flow: CloseFlow,
-    /// 手动一键更新状态（不自动检查）。
     pub update: UpdateStatus,
+    pub poll_generation: Arc<AtomicU64>,
+    pub poll_requests: u32,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
-            page: Page::Join,
-            token_url: TextEdit::new(default_token_url()),
-            room: TextEdit::new(""),
-            nickname: TextEdit::new(""),
-            errors: FieldErrors::default(),
-            joining: false,
+            page: Page::IdentitySetup,
+            token_base: default_token_url(),
+            identity_store: None,
+            clipboard: Box::new(MemoryClipboard::new()),
+            prefs_root: None,
+            user_id: None,
+            token: None,
+            nickname: String::new(),
+            identity_input: TextEdit::new(""),
+            identity_error: None,
+            identity_submitting: false,
+            domains: Vec::new(),
+            selected_domain_id: None,
+            detail: None,
+            domains_loading: false,
+            detail_loading: false,
+            main_error: None,
+            ended_reason: None,
+            menu: None,
+            modal: None,
+            joined_channel_id: None,
+            joining_channel_id: None,
+            pending_join_channel: None,
+            session_channel_id: None,
             snapshot: None,
             threshold: THRESHOLD_DEFAULT,
             local_muted: false,
             level: 0.0,
             warnings: Vec::new(),
-            ended_reason: None,
             session: None,
+            master_volume: MASTER_VOLUME_DEFAULT,
+            member_volumes: BTreeMap::new(),
+            volume_panel_member: None,
+            settings_nickname: TextEdit::new(""),
+            settings_error: None,
+            settings_saving: false,
+            settings_status: None,
+            copied_until: None,
+            last_copied: None,
             app_handle: None,
             close_flow: CloseFlow::default(),
             update: UpdateStatus::default(),
+            poll_generation: Arc::new(AtomicU64::new(0)),
+            poll_requests: 0,
         }
     }
 }
 
 impl UiState {
-    // ---------- 表单字段 ----------
+    // ---------- 初始化与身份 ----------
 
-    /// token 服务地址输入框当前文本。
-    pub fn token_url_text(&self) -> &str {
-        &self.token_url.text
-    }
-
-    /// 房间名输入框当前文本。
-    pub fn room_text(&self) -> &str {
-        &self.room.text
-    }
-
-    /// 昵称输入框当前文本。
-    pub fn nickname_text(&self) -> &str {
-        &self.nickname.text
-    }
-
-    /// 程序化设置 token 服务地址（替换编辑缓冲并清空光标）。
-    pub fn set_token_url(&mut self, value: impl Into<String>) {
-        self.token_url = TextEdit::new(value);
-    }
-
-    /// 程序化设置房间名。
-    pub fn set_room(&mut self, value: impl Into<String>) {
-        self.room = TextEdit::new(value);
-    }
-
-    /// 程序化设置昵称。
-    pub fn set_nickname(&mut self, value: impl Into<String>) {
-        self.nickname = TextEdit::new(value);
-    }
-
-    /// 校验整个表单：全部通过返回裁剪后的 [`JoinRequest`]，否则返回字段错误。
-    pub fn validate(&self) -> Result<JoinRequest, FieldErrors> {
-        let mut errors = FieldErrors::default();
-        let token_base = match validate_token_url(self.token_url_text()) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                errors.token_url = Some(e);
-                None
-            }
+    /// 真实应用初始化：加载本机身份与音量偏好，不触碰系统凭据的场景/单测不调用。
+    pub fn init_from_storage(&mut self) {
+        let root = crate::identity_store::default_app_dir();
+        self.prefs_root = Some(root.clone());
+        self.identity_store = Some(Box::new(LocalIdentityStore::with_default_credentials(
+            &root,
+        )));
+        self.clipboard = Box::new(crate::clipboard::SystemClipboard);
+        let prefs = AudioPrefs::load(&root);
+        self.member_volumes = prefs.member_volumes;
+        let loaded = match self.identity_store.as_ref() {
+            Some(store) => store.load(),
+            None => Ok(None),
         };
-        let room = match validate_room(self.room_text()) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                errors.room = Some(e);
-                None
+        match loaded {
+            Ok(Some(identity)) => {
+                self.apply_identity(identity);
+                self.page = Page::Main;
+                self.start_load_domains();
+                self.restart_polling();
             }
-        };
-        let nickname = match validate_nickname(self.nickname_text()) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                errors.nickname = Some(e);
-                None
+            Ok(None) => {
+                self.page = Page::IdentitySetup;
             }
-        };
-        match (token_base, room, nickname) {
-            (Some(token_base), Some(room), Some(nickname)) => {
-                Ok(JoinRequest { token_base, room, nickname })
-            }
-            _ => Err(errors),
-        }
-    }
-
-    /// 提交加入：本地校验不通过时只写入字段错误、保持非加入中并返回 `None`
-    ///（绝不发起请求）；通过时清空错误、置 `joining = true` 并返回裁剪后的请求。
-    ///
-    /// 6.3 的会话接线在收到 `Some(req)` 后启动会话线程（`SessionHandle`）；
-    /// 失败/结束时通过 [`Self::cancel_joining`] / [`Self::end_session`] 回写。
-    pub fn submit(&mut self) -> Option<JoinRequest> {
-        if self.joining {
-            return None;
-        }
-        match self.validate() {
-            Ok(req) => {
-                self.errors.clear();
-                self.joining = true;
-                Some(req)
-            }
-            Err(errors) => {
-                self.errors = errors;
-                self.joining = false;
-                None
+            Err(message) => {
+                self.page = Page::IdentitySetup;
+                self.identity_error = Some(message);
             }
         }
     }
 
-    /// 结束“加入中”状态（6.3：会话启动失败或 Ended 时调用）。
-    pub fn cancel_joining(&mut self) {
-        self.joining = false;
+    fn apply_identity(&mut self, identity: StoredIdentity) {
+        self.user_id = Some(identity.user_id);
+        self.nickname = identity.nickname.clone();
+        self.token = Some(identity.token);
+        self.identity_input = TextEdit::new("");
+        self.settings_nickname = TextEdit::new(identity.nickname);
+        self.identity_error = None;
+        self.identity_submitting = false;
     }
 
-    /// 设置“加入中”状态。
-    pub fn set_joining(&mut self, joining: bool) {
-        self.joining = joining;
+    pub fn set_identity_store(&mut self, store: Box<dyn IdentityStore>) {
+        self.identity_store = Some(store);
     }
 
-    /// 某个字段被编辑后：仅当该字段已显示错误时重新校验，修正后立即消除提示。
-    pub fn revalidate_field(&mut self, field: Field) {
-        if self.errors.get(field).is_none() {
+    pub fn set_clipboard(&mut self, clipboard: Box<dyn Clipboard>) {
+        self.clipboard = clipboard;
+    }
+
+    pub fn set_prefs_root(&mut self, root: PathBuf) {
+        self.prefs_root = Some(root);
+    }
+
+    pub fn identity_input_text(&self) -> &str {
+        &self.identity_input.text
+    }
+
+    pub fn set_identity_input(&mut self, value: impl Into<String>) {
+        self.identity_input = TextEdit::new(value);
+    }
+
+    pub fn settings_nickname_text(&self) -> &str {
+        &self.settings_nickname.text
+    }
+
+    pub fn set_settings_nickname(&mut self, value: impl Into<String>) {
+        self.settings_nickname = TextEdit::new(value);
+    }
+
+    fn api(&self) -> ApiClient {
+        match &self.token {
+            Some(token) => ApiClient::with_token(self.token_base.clone(), token.clone()),
+            None => ApiClient::new(self.token_base.clone()),
+        }
+    }
+
+    /// 身份设置页：创建身份（后台线程 + AppHandle 回写）。
+    pub fn submit_identity(&mut self) {
+        if self.identity_submitting {
             return;
         }
-        let result = match field {
-            Field::TokenUrl => validate_token_url(self.token_url_text()).map(|_| ()),
-            Field::Room => validate_room(self.room_text()).map(|_| ()),
-            Field::Nickname => validate_nickname(self.nickname_text()).map(|_| ()),
+        let nickname = match validate_nickname(self.identity_input_text()) {
+            Ok(name) => name,
+            Err(message) => {
+                self.identity_error = Some(message);
+                return;
+            }
         };
-        self.errors.set(field, result.err());
+        self.identity_error = None;
+        self.identity_submitting = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = ApiClient::new(self.token_base.clone());
+        thread::spawn(move || {
+            let result = client.register(&nickname);
+            app.update(move |s, tx| {
+                s.apply_register_result(result);
+                tx.instant();
+            });
+        });
     }
 
-    /// token 服务地址输入变化后的回调。
-    pub fn on_token_url_edited(&mut self) {
-        self.revalidate_field(Field::TokenUrl);
-    }
-
-    /// 房间名输入变化后的回调。
-    pub fn on_room_edited(&mut self) {
-        self.revalidate_field(Field::Room);
-    }
-
-    /// 昵称输入变化后的回调。
-    pub fn on_nickname_edited(&mut self) {
-        self.revalidate_field(Field::Nickname);
-    }
-
-    // ---------- 页面与会话快照 ----------
-
-    /// 直接切换页面。
-    pub fn set_page(&mut self, page: Page) {
-        self.page = page;
-    }
-
-    /// 应用房间快照：更新最近快照，离开加入中状态并显示房间页。
-    ///
-    /// 同时同步本机状态：`meter_db`（dBFS）经 [`level_from_dbfs`] 换算为 0..=1 电平，
-    /// 快照中 `is_local` 成员的静音标记同步到本机静音开关。6.3 会话接线只需把
-    /// `SessionEvent::Entered` / `Snapshot` 喂给本方法即可。
-    pub fn apply_snapshot(&mut self, snapshot: RoomSnapshot) {
-        self.level = level_from_dbfs(snapshot.meter_db);
-        if let Some(local) = snapshot.members.iter().find(|m| m.is_local) {
-            self.local_muted = local.muted;
+    pub fn apply_register_result(&mut self, result: Result<RegisteredIdentity, ApiError>) {
+        self.identity_submitting = false;
+        match result {
+            Ok(registered) => {
+                let stored = StoredIdentity {
+                    user_id: registered.user_id.clone(),
+                    nickname: registered.nickname.clone(),
+                    token: registered.token.clone(),
+                };
+                if let Some(store) = self.identity_store.as_ref() {
+                    if let Err(message) = store.save(&stored) {
+                        self.identity_error = Some(message);
+                        return;
+                    }
+                }
+                self.apply_identity(stored);
+                self.page = Page::Main;
+                self.start_load_domains();
+                self.restart_polling();
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.handle_unauthorized();
+                } else {
+                    self.identity_error = Some(err.message());
+                }
+            }
         }
-        self.snapshot = Some(snapshot);
-        self.page = Page::Room;
-        self.joining = false;
+    }
+
+    /// 处理 401：清除凭证与残留会话并回到身份设置页。
+    pub fn handle_unauthorized(&mut self) {
+        if let Some(store) = self.identity_store.as_ref() {
+            let _ = store.clear();
+        }
+        self.release_session_now();
+        self.clear_main_state();
+        self.user_id = None;
+        self.token = None;
+        self.nickname.clear();
+        self.identity_submitting = false;
+        self.settings_saving = false;
+        self.identity_error = Some("本机身份已失效".to_string());
+        self.page = Page::IdentitySetup;
+        self.master_volume = MASTER_VOLUME_DEFAULT;
+        self.invalidate_polling();
+    }
+
+    fn release_session_now(&mut self) {
+        if let Some(handle) = self.session.take() {
+            let _ = handle.leave();
+            // Drop 句柄：命令通道关闭后会话线程同样走 Left 清理路径并释放音频设备。
+            drop(handle);
+        }
+        self.clear_voice_state();
+    }
+
+    fn clear_main_state(&mut self) {
+        self.domains.clear();
+        self.selected_domain_id = None;
+        self.detail = None;
+        self.domains_loading = false;
+        self.detail_loading = false;
+        self.main_error = None;
         self.ended_reason = None;
+        self.menu = None;
+        self.modal = None;
+        self.volume_panel_member = None;
     }
 
-    /// 当前最近一次快照（不存在时 `None`）。
-    pub fn snapshot(&self) -> Option<&RoomSnapshot> {
-        self.snapshot.as_ref()
+    // ---------- 域列表与详情 ----------
+
+    pub fn start_load_domains(&mut self) {
+        self.domains_loading = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.list_domains();
+            app.update(move |s, tx| {
+                s.apply_domains_result(result);
+                tx.instant();
+            });
+        });
     }
 
-    /// 当前是否处于重连中。
+    pub fn apply_domains_result(&mut self, result: Result<Vec<DomainSummary>, ApiError>) {
+        self.domains_loading = false;
+        match result {
+            Ok(list) => {
+                self.domains = list;
+                let current_ok = self
+                    .selected_domain_id
+                    .as_ref()
+                    .is_some_and(|id| self.domains.iter().any(|d| &d.domain_id == id));
+                if !current_ok {
+                    self.selected_domain_id = self.domains.first().map(|d| d.domain_id.clone());
+                    self.detail = None;
+                }
+                self.main_error = None;
+                if let Some(id) = self.selected_domain_id.clone() {
+                    self.start_load_detail(&id);
+                } else {
+                    self.detail = None;
+                    self.detail_loading = false;
+                }
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.handle_unauthorized();
+                } else {
+                    self.main_error = Some(err.message());
+                }
+            }
+        }
+    }
+
+    pub fn select_domain(&mut self, domain_id: &str) {
+        self.menu = None;
+        self.modal = None;
+        self.main_error = None;
+        if self.selected_domain_id.as_deref() == Some(domain_id) && self.detail.is_some() {
+            self.restart_polling();
+            return;
+        }
+        self.selected_domain_id = Some(domain_id.to_string());
+        self.detail = None;
+        self.start_load_detail(domain_id);
+        self.restart_polling();
+    }
+
+    fn start_load_detail(&mut self, domain_id: &str) {
+        self.detail_loading = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        let domain_id = domain_id.to_string();
+        let request_id = domain_id.clone();
+        thread::spawn(move || {
+            let result = client.domain_detail(&request_id);
+            app.update(move |s, tx| {
+                s.apply_domain_detail_result(&domain_id, result);
+                tx.instant();
+            });
+        });
+    }
+
+    fn spawn_detail_refresh(&mut self) {
+        if self.detail_loading {
+            return;
+        }
+        let Some(domain_id) = self.selected_domain_id.clone() else {
+            return;
+        };
+        self.poll_requests = self.poll_requests.saturating_add(1);
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.domain_detail(&domain_id);
+            app.update(move |s, tx| {
+                s.apply_domain_detail_result(&domain_id, result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn apply_domain_detail_result(
+        &mut self,
+        domain_id: &str,
+        result: Result<DomainDetail, ApiError>,
+    ) {
+        if self.selected_domain_id.as_deref() != Some(domain_id) {
+            return;
+        }
+        self.detail_loading = false;
+        match result {
+            Ok(detail) => {
+                if let Some(domain) = self
+                    .domains
+                    .iter_mut()
+                    .find(|d| d.domain_id == domain_id)
+                {
+                    domain.name = detail.name.clone();
+                    domain.role = detail.role.clone();
+                    domain.is_owner = detail.is_owner;
+                }
+                self.detail = Some(detail);
+                self.main_error = None;
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.handle_unauthorized();
+                } else {
+                    self.main_error = Some(err.message());
+                }
+            }
+        }
+    }
+
+    // ---------- 轮询 ----------
+
+    pub fn invalidate_polling(&self) {
+        self.poll_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn restart_polling(&self) {
+        let generation = self.poll_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let generator = Arc::clone(&self.poll_generation);
+        thread::spawn(move || loop {
+            thread::sleep(POLL_INTERVAL);
+            if generator.load(Ordering::SeqCst) != generation {
+                break;
+            }
+            let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let alive_check = Arc::clone(&alive);
+            let generator_check = Arc::clone(&generator);
+            app.update(move |s, tx| {
+                if generator_check.load(Ordering::SeqCst) != generation || s.page != Page::Main {
+                    alive_check.store(false, Ordering::SeqCst);
+                } else {
+                    s.poll_tick();
+                }
+                tx.instant();
+            });
+            if !alive.load(Ordering::SeqCst) {
+                break;
+            }
+        });
+    }
+
+    /// 主页面轮询一拍：刷新当前域详情（仅主页面）。
+    pub fn poll_tick(&mut self) {
+        if self.page == Page::Main && self.closing_guard() && self.token.is_some() {
+            self.spawn_detail_refresh();
+        }
+    }
+
+    fn closing_guard(&self) -> bool {
+        !self.is_closing()
+    }
+
+    // ---------- 菜单 ----------
+
+    pub fn open_domain_menu(&mut self, domain_id: &str) {
+        self.menu = Some(MenuTarget::Domain(domain_id.to_string()));
+        self.modal = None;
+    }
+
+    pub fn open_channel_menu(&mut self, channel_id: &str) {
+        self.menu = Some(MenuTarget::Channel(channel_id.to_string()));
+        self.modal = None;
+    }
+
+    pub fn close_menu(&mut self) {
+        self.menu = None;
+    }
+
+    pub fn is_domain_menu_open(&self, domain_id: &str) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|m| matches!(m, MenuTarget::Domain(id) if id == domain_id))
+    }
+
+    pub fn is_channel_menu_open(&self, channel_id: &str) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|m| matches!(m, MenuTarget::Channel(id) if id == channel_id))
+    }
+
+    pub fn copy_text(&mut self, text: &str) {
+        if self.clipboard.copy(text).is_ok() {
+            self.last_copied = Some(text.to_string());
+            self.copied_until = Some(Instant::now() + COPIED_FEEDBACK);
+            if let Some(app) = self.app_handle.clone() {
+                thread::spawn(move || {
+                    thread::sleep(COPIED_FEEDBACK);
+                    app.update(|s, tx| {
+                        s.copied_until = None;
+                        tx.instant();
+                    });
+                });
+            }
+        }
+    }
+
+    pub fn copy_domain_name(&mut self, domain_id: &str) {
+        let name = self
+            .domains
+            .iter()
+            .find(|d| d.domain_id == domain_id)
+            .map(|d| d.name.clone())
+            .or_else(|| {
+                self.detail
+                    .as_ref()
+                    .filter(|d| d.domain_id == domain_id)
+                    .map(|d| d.name.clone())
+            });
+        if let Some(name) = name {
+            self.copy_text(&name);
+        }
+        self.close_menu();
+    }
+
+    pub fn copy_invite_code(&mut self) {
+        if let Some(detail) = &self.detail {
+            if detail.is_owner {
+                if let Some(code) = detail.invite_code.clone() {
+                    self.copy_text(&code);
+                }
+            }
+        }
+        self.close_menu();
+    }
+
+    pub fn copy_channel_name(&mut self, channel_id: &str) {
+        let name = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.channels.iter().find(|c| c.channel_id == channel_id))
+            .map(|c| c.name.clone());
+        if let Some(name) = name {
+            self.copy_text(&name);
+        }
+        self.close_menu();
+    }
+
+    pub fn show_copied(&self) -> bool {
+        self.copied_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    // ---------- 弹层与操作 ----------
+
+    pub fn open_add_domain(&mut self) {
+        self.close_menu();
+        self.modal = Some(ModalState::AddDomain {
+            name: TextEdit::new(""),
+            invite: TextEdit::new(""),
+            error: None,
+            submitting: false,
+        });
+    }
+
+    pub fn open_create_channel(&mut self, domain_id: &str) {
+        self.close_menu();
+        self.modal = Some(ModalState::CreateChannel {
+            domain_id: domain_id.to_string(),
+            name: TextEdit::new(""),
+            error: None,
+            submitting: false,
+        });
+    }
+
+    pub fn open_rename_domain(&mut self, domain_id: &str) {
+        self.close_menu();
+        let name = self
+            .domains
+            .iter()
+            .find(|d| d.domain_id == domain_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        self.modal = Some(ModalState::RenameDomain {
+            domain_id: domain_id.to_string(),
+            name: TextEdit::new(name),
+            error: None,
+            submitting: false,
+        });
+    }
+
+    pub fn open_rename_channel(&mut self, channel_id: &str) {
+        self.close_menu();
+        let name = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.channels.iter().find(|c| c.channel_id == channel_id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        self.modal = Some(ModalState::RenameChannel {
+            channel_id: channel_id.to_string(),
+            name: TextEdit::new(name),
+            error: None,
+            submitting: false,
+        });
+    }
+
+    pub fn open_confirm(&mut self, action: ConfirmAction) {
+        self.close_menu();
+        self.modal = Some(ModalState::Confirm {
+            action,
+            error: None,
+            submitting: false,
+        });
+    }
+
+    pub fn request_delete_channel(&mut self, channel_id: &str) {
+        let name = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.channels.iter().find(|c| c.channel_id == channel_id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        self.open_confirm(ConfirmAction::DeleteChannel {
+            channel_id: channel_id.to_string(),
+            name,
+        });
+    }
+
+    pub fn request_delete_domain(&mut self, domain_id: &str) {
+        let name = self
+            .domains
+            .iter()
+            .find(|d| d.domain_id == domain_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        self.open_confirm(ConfirmAction::DeleteDomain {
+            domain_id: domain_id.to_string(),
+            name,
+        });
+    }
+
+    pub fn request_leave_domain(&mut self, domain_id: &str) {
+        let name = self
+            .domains
+            .iter()
+            .find(|d| d.domain_id == domain_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        self.open_confirm(ConfirmAction::LeaveDomain {
+            domain_id: domain_id.to_string(),
+            name,
+        });
+    }
+
+    pub fn request_rotate_invite(&mut self, domain_id: &str) {
+        let name = self
+            .domains
+            .iter()
+            .find(|d| d.domain_id == domain_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        self.open_confirm(ConfirmAction::RotateInvite {
+            domain_id: domain_id.to_string(),
+            name,
+        });
+    }
+
+    pub fn request_reset_identity(&mut self) {
+        self.open_confirm(ConfirmAction::ResetIdentity);
+    }
+
+    pub fn close_modal(&mut self) {
+        self.modal = None;
+    }
+
+    pub fn submit_add_domain_create(&mut self) {
+        let Some(ModalState::AddDomain { name, submitting, error, .. }) = &mut self.modal else {
+            return;
+        };
+        if *submitting {
+            return;
+        }
+        let trimmed = match validate_domain_name(&name.text) {
+            Ok(value) => value,
+            Err(message) => {
+                *error = Some(message);
+                return;
+            }
+        };
+        *error = None;
+        *submitting = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.create_domain(&trimmed);
+            app.update(move |s, tx| {
+                s.apply_create_domain_result(result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn submit_add_domain_join(&mut self) {
+        let Some(ModalState::AddDomain { invite, submitting, error, .. }) = &mut self.modal else {
+            return;
+        };
+        if *submitting {
+            return;
+        }
+        let trimmed = invite.text.trim().to_string();
+        if trimmed.is_empty() {
+            *error = Some("邀请码不能为空".to_string());
+            return;
+        }
+        *error = None;
+        *submitting = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.join_domain(&trimmed);
+            app.update(move |s, tx| {
+                s.apply_join_domain_result(result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn apply_create_domain_result(&mut self, result: Result<CreatedDomain, ApiError>) {
+        match result {
+            Ok(created) => {
+                self.modal = None;
+                self.domains.push(DomainSummary {
+                    domain_id: created.domain_id.clone(),
+                    name: created.name,
+                    role: created.role,
+                    is_owner: created.is_owner,
+                });
+                self.selected_domain_id = Some(created.domain_id.clone());
+                self.detail = None;
+                self.main_error = None;
+                self.start_load_detail(&created.domain_id);
+                self.restart_polling();
+            }
+            Err(err) => self.handle_api_error_modal(err),
+        }
+    }
+
+    pub fn apply_join_domain_result(&mut self, result: Result<DomainSummary, ApiError>) {
+        match result {
+            Ok(summary) => {
+                self.modal = None;
+                if !self.domains.iter().any(|d| d.domain_id == summary.domain_id) {
+                    self.domains.push(summary.clone());
+                }
+                self.selected_domain_id = Some(summary.domain_id.clone());
+                self.detail = None;
+                self.main_error = None;
+                self.start_load_detail(&summary.domain_id);
+                self.restart_polling();
+            }
+            Err(err) => self.handle_api_error_modal(err),
+        }
+    }
+
+    fn handle_api_error_modal(&mut self, err: ApiError) {
+        if err.is_unauthorized() {
+            self.handle_unauthorized();
+            return;
+        }
+        let message = err.message();
+        if let Some(modal) = &mut self.modal {
+            modal.set_error(Some(message));
+        } else {
+            self.main_error = Some(message);
+        }
+    }
+
+    pub fn submit_create_channel(&mut self) {
+        let Some(ModalState::CreateChannel { domain_id, name, submitting, error }) = &mut self.modal else {
+            return;
+        };
+        if *submitting {
+            return;
+        }
+        let domain_id = domain_id.clone();
+        let trimmed = match validate_channel_name(&name.text) {
+            Ok(v) => v,
+            Err(message) => {
+                *error = Some(message);
+                return;
+            }
+        };
+        *error = None;
+        *submitting = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.create_channel(&domain_id, &trimmed);
+            app.update(move |s, tx| {
+                s.apply_create_channel_result(result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn apply_create_channel_result(&mut self, result: Result<ChannelInfo, ApiError>) {
+        match result {
+            Ok(info) => {
+                self.modal = None;
+                if let Some(detail) = &mut self.detail {
+                    detail.channels.push(ChannelDetail {
+                        channel_id: info.channel_id,
+                        name: info.name,
+                        position: info.position,
+                        participants: Vec::new(),
+                    });
+                    detail.channels.sort_by_key(|c| c.position);
+                }
+                self.main_error = None;
+            }
+            Err(err) => self.handle_api_error_modal(err),
+        }
+    }
+
+    pub fn submit_rename_domain(&mut self) {
+        let Some(ModalState::RenameDomain { domain_id, name, submitting, error }) = &mut self.modal else {
+            return;
+        };
+        if *submitting {
+            return;
+        }
+        let domain_id = domain_id.clone();
+        let trimmed = match validate_domain_name(&name.text) {
+            Ok(v) => v,
+            Err(message) => {
+                *error = Some(message);
+                return;
+            }
+        };
+        *error = None;
+        *submitting = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.rename_domain(&domain_id, &trimmed);
+            app.update(move |s, tx| {
+                s.apply_rename_domain_result(result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn apply_rename_domain_result(&mut self, result: Result<DomainSummary, ApiError>) {
+        match result {
+            Ok(summary) => {
+                self.modal = None;
+                if let Some(domain) = self
+                    .domains
+                    .iter_mut()
+                    .find(|d| d.domain_id == summary.domain_id)
+                {
+                    domain.name = summary.name.clone();
+                    domain.role = summary.role.clone();
+                    domain.is_owner = summary.is_owner;
+                }
+                if let Some(detail) = &mut self.detail {
+                    if detail.domain_id == summary.domain_id {
+                        detail.name = summary.name;
+                        detail.role = summary.role;
+                        detail.is_owner = summary.is_owner;
+                    }
+                }
+                self.main_error = None;
+            }
+            Err(err) => self.handle_api_error_modal(err),
+        }
+    }
+
+    pub fn submit_rename_channel(&mut self) {
+        let Some(ModalState::RenameChannel { channel_id, name, submitting, error }) = &mut self.modal else {
+            return;
+        };
+        if *submitting {
+            return;
+        }
+        let channel_id = channel_id.clone();
+        let trimmed = match validate_channel_name(&name.text) {
+            Ok(v) => v,
+            Err(message) => {
+                *error = Some(message);
+                return;
+            }
+        };
+        *error = None;
+        *submitting = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.rename_channel(&channel_id, &trimmed);
+            app.update(move |s, tx| {
+                s.apply_rename_channel_result(result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn apply_rename_channel_result(&mut self, result: Result<ChannelInfo, ApiError>) {
+        match result {
+            Ok(info) => {
+                self.modal = None;
+                if let Some(detail) = &mut self.detail {
+                    if let Some(channel) = detail
+                        .channels
+                        .iter_mut()
+                        .find(|c| c.channel_id == info.channel_id)
+                    {
+                        channel.name = info.name;
+                    }
+                }
+                self.main_error = None;
+            }
+            Err(err) => self.handle_api_error_modal(err),
+        }
+    }
+
+    /// 确认弹层：执行删除/退出/重置邀请码/重置身份。
+    pub fn confirm_modal(&mut self) {
+        let Some(ModalState::Confirm { action, submitting, .. }) = &self.modal else {
+            return;
+        };
+        if *submitting {
+            return;
+        }
+        let action = action.clone();
+        match action {
+            ConfirmAction::DeleteChannel { channel_id, .. } => {
+                if let Some(ModalState::Confirm { submitting, error, .. }) = &mut self.modal {
+                    *submitting = true;
+                    *error = None;
+                }
+                if self.is_in_channel(&channel_id) {
+                    self.release_session_now();
+                }
+                let Some(app) = self.app_handle.clone() else {
+                    return;
+                };
+                let client = self.api();
+                let id = channel_id.clone();
+                thread::spawn(move || {
+                    let result = client.delete_channel(&id);
+                    app.update(move |s, tx| {
+                        s.apply_delete_channel_result(&id, result);
+                        tx.instant();
+                    });
+                });
+            }
+            ConfirmAction::DeleteDomain { domain_id, .. } => {
+                if let Some(ModalState::Confirm { submitting, error, .. }) = &mut self.modal {
+                    *submitting = true;
+                    *error = None;
+                }
+                if self.session_is_in_domain(&domain_id) {
+                    self.release_session_now();
+                }
+                let Some(app) = self.app_handle.clone() else {
+                    return;
+                };
+                let client = self.api();
+                let id = domain_id.clone();
+                thread::spawn(move || {
+                    let result = client.delete_domain(&id);
+                    app.update(move |s, tx| {
+                        s.apply_remove_domain_result(&id, result);
+                        tx.instant();
+                    });
+                });
+            }
+            ConfirmAction::LeaveDomain { domain_id, .. } => {
+                if let Some(ModalState::Confirm { submitting, error, .. }) = &mut self.modal {
+                    *submitting = true;
+                    *error = None;
+                }
+                if self.session_is_in_domain(&domain_id) {
+                    self.release_session_now();
+                }
+                let Some(app) = self.app_handle.clone() else {
+                    return;
+                };
+                let client = self.api();
+                let id = domain_id.clone();
+                thread::spawn(move || {
+                    let result = client.leave_domain(&id);
+                    app.update(move |s, tx| {
+                        s.apply_remove_domain_result(&id, result);
+                        tx.instant();
+                    });
+                });
+            }
+            ConfirmAction::RotateInvite { domain_id, .. } => {
+                if let Some(ModalState::Confirm { submitting, error, .. }) = &mut self.modal {
+                    *submitting = true;
+                    *error = None;
+                }
+                let Some(app) = self.app_handle.clone() else {
+                    return;
+                };
+                let client = self.api();
+                thread::spawn(move || {
+                    let result = client.rotate_invite(&domain_id);
+                    app.update(move |s, tx| {
+                        s.apply_rotate_invite_result(result);
+                        tx.instant();
+                    });
+                });
+            }
+            ConfirmAction::ResetIdentity => {
+                self.perform_reset_identity();
+            }
+        }
+    }
+
+    fn is_in_channel(&self, channel_id: &str) -> bool {
+        self.session.is_some()
+            && (self.joined_channel_id.as_deref() == Some(channel_id)
+                || self.session_channel_id.as_deref() == Some(channel_id))
+    }
+
+    fn session_is_in_domain(&self, domain_id: &str) -> bool {
+        self.session.is_some() && self.selected_domain_id.as_deref() == Some(domain_id)
+    }
+
+    pub fn apply_delete_channel_result(
+        &mut self,
+        channel_id: &str,
+        result: Result<(), ApiError>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.modal = None;
+                if let Some(detail) = &mut self.detail {
+                    detail.channels.retain(|c| c.channel_id != channel_id);
+                }
+                if self.is_in_channel(channel_id) {
+                    self.release_session_now();
+                }
+                self.main_error = None;
+                self.start_load_detail_current();
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.handle_unauthorized();
+                    return;
+                }
+                let message = err.message();
+                self.main_error = Some(message.clone());
+                if let Some(modal) = &mut self.modal {
+                    modal.set_error(Some(message));
+                }
+            }
+        }
+    }
+
+    pub fn apply_remove_domain_result(&mut self, domain_id: &str, result: Result<(), ApiError>) {
+        match result {
+            Ok(()) => {
+                self.modal = None;
+                let was_selected = self.selected_domain_id.as_deref() == Some(domain_id);
+                self.domains.retain(|d| d.domain_id != domain_id);
+                if was_selected {
+                    if self.is_in_channel("") || self.session.is_some() {
+                        self.release_session_now();
+                    }
+                    self.selected_domain_id = self.domains.first().map(|d| d.domain_id.clone());
+                    self.detail = None;
+                    if let Some(next) = self.selected_domain_id.clone() {
+                        self.start_load_detail(&next);
+                    } else {
+                        self.detail_loading = false;
+                    }
+                }
+                self.main_error = None;
+                self.restart_polling();
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.handle_unauthorized();
+                    return;
+                }
+                let message = err.message();
+                self.main_error = Some(message.clone());
+                if let Some(modal) = &mut self.modal {
+                    modal.set_error(Some(message));
+                }
+            }
+        }
+    }
+
+    pub fn apply_rotate_invite_result(&mut self, result: Result<String, ApiError>) {
+        match result {
+            Ok(code) => {
+                self.modal = None;
+                if let Some(detail) = &mut self.detail {
+                    detail.invite_code = Some(code);
+                }
+                self.main_error = None;
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.handle_unauthorized();
+                    return;
+                }
+                let message = err.message();
+                self.main_error = Some(message.clone());
+                if let Some(modal) = &mut self.modal {
+                    modal.set_error(Some(message));
+                }
+            }
+        }
+    }
+
+    fn start_load_detail_current(&mut self) {
+        if let Some(id) = self.selected_domain_id.clone() {
+            self.start_load_detail(&id);
+        }
+    }
+
+    // ---------- 语音会话 ----------
+
+    pub fn is_joined(&self) -> bool {
+        self.joined_channel_id.is_some() && self.session.is_some() && self.snapshot.is_some()
+    }
+
+    pub fn is_joining(&self) -> bool {
+        self.joining_channel_id.is_some()
+    }
+
     pub fn is_reconnecting(&self) -> bool {
         self.snapshot
             .as_ref()
             .is_some_and(|s| s.connection == ConnectionState::Reconnecting)
     }
 
-    /// 当前快照的成员列表（无快照时为空）。
+    pub fn connection_quality(&self) -> ConnectionQuality {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.connection_quality)
+            .unwrap_or(ConnectionQuality::Unknown)
+    }
+
+    pub fn snapshot(&self) -> Option<&RoomSnapshot> {
+        self.snapshot.as_ref()
+    }
+
     pub fn members(&self) -> &[Member] {
-        self.snapshot.as_ref().map(|s| s.members.as_slice()).unwrap_or(&[])
+        self.snapshot
+            .as_ref()
+            .map(|s| s.members.as_slice())
+            .unwrap_or(&[])
     }
 
-    /// 主动离开房间：清空房间态并回到加入页（保留门限与表单输入）。
-    pub fn leave_room(&mut self) {
-        self.page = Page::Join;
+    pub fn leave_voice(&mut self) {
+        if self.close_flow.is_closing() {
+            return;
+        }
+        if self.joining_channel_id.is_some() {
+            return;
+        }
+        if let Some(session) = &self.session {
+            let _ = session.leave();
+        } else {
+            self.clear_voice_state();
+            if self.page == Page::Main {
+                self.start_load_detail_current();
+            }
+        }
+    }
+
+    /// 兼容旧命名：底部离开按钮。
+    pub fn leave_with_session(&mut self) {
+        self.leave_voice();
+    }
+
+    pub fn join_channel(&mut self, channel_id: &str) {
+        if self.close_flow.is_closing() || self.joining_channel_id.is_some() {
+            return;
+        }
+        if self.joined_channel_id.as_deref() == Some(channel_id) {
+            return;
+        }
+        if self.session.is_some() {
+            // 先离开当前频道，Ended(Left) 后再进入目标频道。
+            self.pending_join_channel = Some(channel_id.to_string());
+            self.joining_channel_id = Some(channel_id.to_string());
+            self.menu = None;
+            if let Some(session) = &self.session {
+                let _ = session.leave();
+            }
+            return;
+        }
+        self.start_join_channel(channel_id);
+    }
+
+    fn start_join_channel(&mut self, channel_id: &str) {
+        let (Some(token), Some(_user_id)) = (self.token.clone(), self.user_id.clone()) else {
+            self.handle_unauthorized();
+            return;
+        };
+        self.joining_channel_id = Some(channel_id.to_string());
+        self.menu = None;
+        self.main_error = None;
+        self.ended_reason = None;
+        let mut options = SessionOptions::new(
+            self.token_base.clone(),
+            channel_id.to_string(),
+            token,
+        );
+        options.threshold_db = self.threshold;
+        options.master_volume = self.master_volume;
+        options.member_volumes = self.member_volumes.clone();
+        match SessionHandle::try_spawn(options) {
+            Ok(mut handle) => {
+                let events = if self.app_handle.is_some() {
+                    handle.take_events()
+                } else {
+                    None
+                };
+                self.session = Some(handle);
+                self.session_channel_id = Some(channel_id.to_string());
+                if let (Some(app), Some(events)) = (self.app_handle.clone(), events) {
+                    super::flow::spawn_session_bridge(events, app);
+                }
+            }
+            Err(err) => {
+                self.joining_channel_id = None;
+                self.main_error = Some(format!("启动会话失败：{err}"));
+            }
+        }
+    }
+
+    fn clear_voice_state(&mut self) {
+        self.joined_channel_id = None;
+        self.joining_channel_id = None;
+        self.pending_join_channel = None;
+        self.session_channel_id = None;
         self.snapshot = None;
-        self.joining = false;
-        self.local_muted = false;
         self.level = 0.0;
+        self.local_muted = false;
         self.warnings.clear();
+        self.volume_panel_member = None;
+        self.master_volume = MASTER_VOLUME_DEFAULT;
     }
 
-    /// 会话结束：回到加入页并记录最近一次 Ended 原因。
-    pub fn end_session(&mut self, reason: impl Into<String>) {
-        self.leave_room();
-        self.ended_reason = Some(reason.into());
+    pub fn apply_session_event(&mut self, event: SessionEvent) -> bool {
+        match event {
+            SessionEvent::Entered(snapshot) | SessionEvent::Snapshot(snapshot) => {
+                self.apply_snapshot(snapshot);
+                false
+            }
+            SessionEvent::Warning(text) => {
+                self.set_warning(short_warning(&text));
+                false
+            }
+            SessionEvent::Ended(reason) => {
+                let pending = self.pending_join_channel.take();
+                let unauthorized = matches!(reason, EndReason::Unauthorized);
+                self.session = None;
+                self.clear_voice_state();
+                if unauthorized {
+                    self.handle_unauthorized();
+                    return true;
+                }
+                if let Some(target) = pending {
+                    if matches!(reason, EndReason::Left) {
+                        self.start_join_channel(&target);
+                        return false;
+                    }
+                }
+                let text = super::flow::end_reason_text(&reason);
+                self.ended_reason = Some(text);
+                if self.page == Page::Main {
+                    self.start_load_detail_current();
+                }
+                true
+            }
+        }
     }
 
-    // ---------- 警告集合 ----------
+    pub fn apply_snapshot(&mut self, snapshot: RoomSnapshot) {
+        self.level = level_from_dbfs(snapshot.meter_db);
+        if let Some(local) = snapshot.members.iter().find(|m| m.is_local) {
+            self.local_muted = local.muted;
+        }
+        if self.session_channel_id.is_none() {
+            self.session_channel_id = Some(snapshot.room.clone());
+        }
+        self.joined_channel_id = Some(snapshot.room.clone());
+        self.joining_channel_id = None;
+        self.snapshot = Some(snapshot);
+        self.ended_reason = None;
+    }
 
-    /// 添加一条警告（去重；空白警告忽略）。
     pub fn set_warning(&mut self, warning: impl Into<String>) {
         let warning = warning.into();
         if !warning.trim().is_empty() && !self.warnings.contains(&warning) {
@@ -419,7 +1520,6 @@ impl UiState {
         }
     }
 
-    /// 替换整个警告集合（去重）。
     pub fn set_warnings(&mut self, warnings: impl IntoIterator<Item = String>) {
         self.warnings.clear();
         for w in warnings {
@@ -427,17 +1527,15 @@ impl UiState {
         }
     }
 
-    /// 移除一条警告。
     pub fn remove_warning(&mut self, warning: &str) {
         self.warnings.retain(|w| w != warning);
     }
 
-    /// 清空全部警告。
     pub fn clear_warnings(&mut self) {
         self.warnings.clear();
     }
 
-    /// 当前应显示的警告：显式警告集合 + 重连中自动派生警告（去重，保持顺序）。
+    /// 当前应显示的警告：显式警告 + 重连中派生警告，可多条共存并去重。
     pub fn active_warnings(&self) -> Vec<String> {
         let mut out = self.warnings.clone();
         if self.is_reconnecting() {
@@ -446,53 +1544,257 @@ impl UiState {
                 out.push(reconnect);
             }
         }
+        // 加入语音才显示会话级警告
+        if self.joined_channel_id.is_none() {
+            out.retain(|w| w == WARN_DENOISE_UNAVAILABLE || w == WARN_MIC_UNAVAILABLE || w == WARN_OUTPUT_UNAVAILABLE);
+        }
         out
     }
 
-    // ---------- 本机门限 / 静音 / 电平 ----------
-
-    /// 设置本机门限并夹取到 [-60, -20] dBFS。
     pub fn set_threshold(&mut self, value: i32) -> i32 {
         self.threshold = value.clamp(THRESHOLD_MIN, THRESHOLD_MAX);
         self.threshold
     }
 
-    /// 按步长（[`THRESHOLD_STEP`]）增减门限并夹取边界。
     pub fn adjust_threshold(&mut self, steps: i32) -> i32 {
         self.set_threshold(self.threshold.saturating_add(steps.saturating_mul(THRESHOLD_STEP)))
     }
 
-    /// 切换本机静音，返回切换后的静音状态。
-    pub fn toggle_muted(&mut self) -> bool {
-        self.local_muted = !self.local_muted;
-        self.local_muted
+    /// 门限滑块：写状态并直接更新会话门限原子量（下一帧生效）。
+    pub fn apply_threshold(&mut self, value: i32) {
+        let clamped = self.set_threshold(value);
+        if let Some(session) = &self.session {
+            session.set_threshold_db(clamped);
+        }
     }
 
-    /// 设置本机静音状态。
-    pub fn set_muted(&mut self, muted: bool) {
+    pub fn toggle_muted_with_session(&mut self) -> bool {
+        if !self.is_joined() {
+            return self.local_muted;
+        }
+        let next = !self.local_muted;
+        self.apply_muted(next);
+        next
+    }
+
+    pub fn apply_muted(&mut self, muted: bool) {
+        if let Some(session) = &self.session {
+            session.set_muted(muted);
+        }
         self.local_muted = muted;
+        if muted {
+            self.level = 0.0;
+        }
     }
 
-    /// 设置本机实时电平：夹取到 0.0..=1.0，NaN/无穷归零。
+    pub fn toggle_mute(&mut self) {
+        let _ = self.toggle_muted_with_session();
+    }
+
     pub fn set_level(&mut self, level: f32) {
         self.level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
     }
 
-    // ---------- 会话接线 ----------
+    // ---------- 音量 ----------
 
-    /// 是否正在关闭窗口清理会话（期间禁止加入/离开）。
-    pub fn is_closing(&self) -> bool {
-        self.close_flow.is_closing()
+    pub fn set_master_volume(&mut self, value: u8) {
+        let value = value.min(100);
+        self.master_volume = value;
+        if let Some(session) = &self.session {
+            session.set_master_volume(value);
+        }
     }
 
-    // ---------- 手动一键更新 ----------
+    pub fn master_volume_gain(&self) -> f32 {
+        self.master_volume as f32 / 100.0
+    }
 
-    /// 是否正在检查/下载/重启（期间禁用加入与重复更新）。
+    pub fn member_volume(&self, user_id: &str) -> u8 {
+        self.member_volumes
+            .get(user_id)
+            .copied()
+            .unwrap_or(MEMBER_VOLUME_DEFAULT)
+    }
+
+    pub fn set_member_volume(&mut self, user_id: &str, volume: u8) {
+        let volume = volume.min(MEMBER_VOLUME_MAX);
+        self.member_volumes.insert(user_id.to_string(), volume);
+        if let Some(session) = &self.session {
+            session.set_member_volume(user_id, volume);
+        }
+        self.save_audio_prefs();
+    }
+
+    fn save_audio_prefs(&self) {
+        let Some(root) = &self.prefs_root else {
+            return;
+        };
+        let prefs = AudioPrefs {
+            member_volumes: self.member_volumes.clone(),
+        };
+        let _ = prefs.save(root);
+    }
+
+    pub fn toggle_volume_panel(&mut self, user_id: &str) {
+        if self.volume_panel_member.as_deref() == Some(user_id) {
+            self.volume_panel_member = None;
+        } else {
+            self.volume_panel_member = Some(user_id.to_string());
+        }
+    }
+
+    // ---------- 设置页 ----------
+
+    pub fn open_settings(&mut self) {
+        if self.page != Page::Main {
+            return;
+        }
+        self.page = Page::Settings;
+        self.close_menu();
+        self.modal = None;
+        self.settings_nickname = TextEdit::new(self.nickname.clone());
+        self.settings_error = None;
+        self.settings_status = None;
+        self.invalidate_polling();
+    }
+
+    pub fn back_to_main(&mut self) {
+        if self.page != Page::Settings {
+            return;
+        }
+        self.page = Page::Main;
+        self.main_error = None;
+        self.restart_polling();
+        self.start_load_detail_current();
+    }
+
+    pub fn save_settings_nickname(&mut self) {
+        if self.settings_saving {
+            return;
+        }
+        let nickname = match validate_nickname(self.settings_nickname_text()) {
+            Ok(name) => name,
+            Err(message) => {
+                self.settings_error = Some(message);
+                return;
+            }
+        };
+        self.settings_error = None;
+        self.settings_status = None;
+        self.settings_saving = true;
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.patch_nickname(&nickname);
+            app.update(move |s, tx| {
+                s.apply_settings_nickname_result(result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn apply_settings_nickname_result(&mut self, result: Result<Profile, ApiError>) {
+        self.settings_saving = false;
+        match result {
+            Ok(profile) => {
+                let new_name = profile.nickname;
+                self.nickname = new_name.clone();
+                self.settings_nickname = TextEdit::new(new_name.clone());
+                self.settings_status = Some("已保存".to_string());
+                self.settings_error = None;
+                if let (Some(store), Some(user_id), Some(token)) = (
+                    self.identity_store.as_ref(),
+                    self.user_id.clone(),
+                    self.token.clone(),
+                ) {
+                    let _ = store.save(&StoredIdentity {
+                        user_id,
+                        nickname: new_name.clone(),
+                        token,
+                    });
+                }
+                if let Some(snapshot) = &mut self.snapshot {
+                    if let Some(local) = snapshot.members.iter_mut().find(|m| m.is_local) {
+                        local.name = new_name.clone();
+                    }
+                }
+                if let Some(session) = &self.session {
+                    session.set_local_name(new_name);
+                }
+            }
+            Err(err) => {
+                if err.is_unauthorized() {
+                    self.handle_unauthorized();
+                } else {
+                    self.settings_error = Some(err.message());
+                }
+            }
+        }
+    }
+
+    pub fn perform_reset_identity(&mut self) {
+        self.modal = None;
+        self.release_session_now();
+        let Some(app) = self.app_handle.clone() else {
+            self.finish_identity_reset();
+            return;
+        };
+        let client = self.api();
+        thread::spawn(move || {
+            let result = client.delete_me();
+            app.update(move |s, tx| {
+                s.apply_delete_identity_result(result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn apply_delete_identity_result(&mut self, _result: Result<(), ApiError>) {
+        self.finish_identity_reset();
+    }
+
+    fn finish_identity_reset(&mut self) {
+        if let Some(store) = self.identity_store.as_ref() {
+            let _ = store.clear();
+        }
+        self.release_session_now();
+        self.clear_main_state();
+        self.user_id = None;
+        self.token = None;
+        self.nickname.clear();
+        self.identity_input = TextEdit::new("");
+        self.identity_error = None;
+        self.identity_submitting = false;
+        self.settings_nickname = TextEdit::new("");
+        self.settings_error = None;
+        self.settings_saving = false;
+        self.settings_status = None;
+        self.member_volumes.clear();
+        self.master_volume = MASTER_VOLUME_DEFAULT;
+        self.page = Page::IdentitySetup;
+        self.invalidate_polling();
+    }
+
+    // ---------- 更新 / 关闭 ----------
+
     pub fn is_update_busy(&self) -> bool {
         self.update.is_busy()
     }
 
-    /// 应用更新线程事件；返回 true 表示应关闭窗口以应用更新。
+    pub fn can_check_update(&self) -> bool {
+        self.page == Page::Settings
+            && !self.update.is_busy()
+            && !self.is_closing()
+            && self.joining_channel_id.is_none()
+            && self.session.is_none()
+    }
+
+    pub fn update_blocked_in_voice(&self) -> bool {
+        self.page == Page::Settings && self.session.is_some()
+    }
+
     pub fn apply_update_event(&mut self, event: UpdateEvent) -> bool {
         match event {
             UpdateEvent::UpToDate { latest } => {
@@ -514,106 +1816,55 @@ impl UiState {
         }
     }
 
-    /// 手动触发“一键更新”：仅加入页空闲时可触发，有新版本则下载并重启应用。
+    /// 手动触发检查更新：仅设置页、无语音会话、非关闭/加入/更新中可用。
     pub fn start_update(&mut self) {
-        if self.update.is_busy()
-            || self.joining
-            || self.is_closing()
-            || self.page != Page::Join
-            || self.session.is_some()
-        {
+        if !self.can_check_update() {
             return;
         }
         let Some(app) = self.app_handle.clone() else {
-            self.update = UpdateStatus::Failed("界面尚未就绪，无法更新".to_string());
+            self.update = UpdateStatus::Failed("界面尚未就绪".to_string());
             return;
         };
         self.update = UpdateStatus::Checking;
         update::spawn_check_and_update(app);
     }
 
-    /// 提交加入并启动会话：校验通过 → 进入加入中 → 启动会话线程与事件桥接。
-    pub fn submit_and_start(&mut self) {
-        if self.close_flow.is_closing() || self.update.is_busy() {
-            return;
-        }
-        let Some(request) = self.submit() else {
-            return;
-        };
-        match SessionHandle::try_spawn(request.token_base, request.room, request.nickname) {
-            Ok(mut handle) => {
-                let events = handle.take_events();
-                self.session = Some(handle);
-                self.joining = true;
-                if let (Some(app), Some(events)) = (self.app_handle.clone(), events) {
-                    super::flow::spawn_session_bridge(events, app);
-                }
-            }
-            Err(err) => {
-                self.cancel_joining();
-                self.end_session(format!("启动会话失败：{err}"));
-            }
-        }
-    }
-
-    /// 应用一条会话事件；返回 true 表示收到 Ended（会话已结束）。
-    pub fn apply_session_event(&mut self, event: SessionEvent) -> bool {
-        match event {
-            SessionEvent::Entered(snapshot) | SessionEvent::Snapshot(snapshot) => {
-                self.apply_snapshot(snapshot);
-                false
-            }
-            SessionEvent::Warning(text) => {
-                self.set_warning(text);
-                false
-            }
-            SessionEvent::Ended(reason) => {
-                self.session = None;
-                self.end_session(super::flow::end_reason_text(&reason));
-                true
-            }
-        }
-    }
-
-    /// 门限滑块：写状态并直接更新会话门限原子量（下一帧生效）。
-    pub fn apply_threshold(&mut self, value: i32) {
-        let clamped = self.set_threshold(value);
-        if let Some(session) = &self.session {
-            session.set_threshold_db(clamped);
-        }
-    }
-
-    /// 静音控件：立即写原子量并发送命令，同时更新 UI 显示。
-    pub fn toggle_muted_with_session(&mut self) -> bool {
-        let next = !self.local_muted;
-        self.apply_muted(next);
-        next
-    }
-
-    /// 设置静音并同步会话（立即写原子量 + 发命令）。
-    pub fn apply_muted(&mut self, muted: bool) {
-        if let Some(session) = &self.session {
-            session.set_muted(muted);
-        }
-        self.set_muted(muted);
-    }
-
-    /// 离开按钮：通知会话离开（等待 Ended 返回加入页）；无会话时直接回加入页。
-    pub fn leave_with_session(&mut self) {
-        if self.close_flow.is_closing() {
-            return;
-        }
-        if let Some(session) = &self.session {
-            let _ = session.leave();
-        } else {
-            self.leave_room();
-        }
+    pub fn is_closing(&self) -> bool {
+        self.close_flow.is_closing()
     }
 }
 
-// ---------- 场景构造（`--scene` 与测试共用） ----------
+/// 把会话层的警告长文本归一为简短标签。
+pub fn short_warning(text: &str) -> String {
+    if text.contains("降噪不可用") {
+        WARN_DENOISE_UNAVAILABLE.to_string()
+    } else if text.contains("麦克风不可用") {
+        WARN_MIC_UNAVAILABLE.to_string()
+    } else if text.contains("输出设备不可用") {
+        WARN_OUTPUT_UNAVAILABLE.to_string()
+    } else if text.contains("重连中") {
+        WARN_RECONNECTING.to_string()
+    } else if let Some((head, _)) = text.split_once('（') {
+        head.trim().to_string()
+    } else {
+        text.trim().to_string()
+    }
+}
 
-/// 构造一个成员（测试与场景共用）。
+pub fn level_from_dbfs(db: f32) -> f32 {
+    if db.is_finite() {
+        ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub fn dbfs_from_level(level: f32) -> f32 {
+    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+    -60.0 + level * 60.0
+}
+
+/// 场景/测试辅助构造成员。
 pub fn member(
     identity: &str,
     name: &str,
@@ -630,10 +1881,7 @@ pub fn member(
     }
 }
 
-/// 构造一个房间快照（测试与场景共用）。
-///
-/// 从会话层的空状态快照出发只覆盖稳定字段（room/connection/members），
-/// 这样快照结构新增字段（例如电平）时这里无需同步改动。
+/// 场景/测试辅助构造房间快照。
 pub fn snapshot(room: &str, connection: ConnectionState, members: Vec<Member>) -> RoomSnapshot {
     let mut snap = crate::session::snapshot::snapshot(&crate::session::snapshot::empty_state(room));
     snap.connection = connection;
@@ -641,420 +1889,545 @@ pub fn snapshot(room: &str, connection: ConnectionState, members: Vec<Member>) -
     snap
 }
 
-/// 把会话层电平读数（dBFS，-60..=0 有效，更低/静音视为 0）换算为 0.0..=1.0 的电平表读数。
-///
-/// 6.3 会话接线可用它把采集侧的电平写进 [`UiState::set_level`]。
-pub fn level_from_dbfs(db: f32) -> f32 {
-    if db.is_finite() { ((db + 60.0) / 60.0).clamp(0.0, 1.0) } else { 0.0 }
-}
-
-/// 把 0.0..=1.0 的电平表读数换算回 dBFS（测试与场景构造使用）。
-pub fn dbfs_from_level(level: f32) -> f32 {
-    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
-    -60.0 + level * 60.0
+pub fn snapshot_with_quality(
+    room: &str,
+    connection: ConnectionState,
+    quality: ConnectionQuality,
+    members: Vec<Member>,
+) -> RoomSnapshot {
+    let mut snap = snapshot(room, connection, members);
+    snap.connection_quality = quality;
+    snap
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::runner::SessionEvent;
 
-    fn room_members() -> Vec<Member> {
-        vec![
-            member("local-1", "小明", true, false, false),
-            member("remote-1", "阿强", false, false, false),
-            member("remote-2", "小美", false, true, false),
-        ]
+    fn identity_state() -> UiState {
+        let mut s = UiState::default();
+        s.apply_register_result(Ok(RegisteredIdentity {
+            user_id: "u1".into(),
+            nickname: "小明".into(),
+            token: "token-1".into(),
+        }));
+        s
     }
 
-    fn connected_snapshot() -> RoomSnapshot {
-        snapshot("开黑一队", ConnectionState::Connected, room_members())
+    fn domain(id: &str, name: &str, owner: bool) -> DomainSummary {
+        DomainSummary {
+            domain_id: id.into(),
+            name: name.into(),
+            role: if owner { "owner" } else { "member" }.into(),
+            is_owner: owner,
+        }
     }
 
-    // ================= 加入页状态 =================
+    fn detail_with_channels(owner: bool) -> DomainDetail {
+        DomainDetail {
+            domain_id: "d1".into(),
+            name: "开黑基地".into(),
+            role: if owner { "owner" } else { "member" }.into(),
+            is_owner: owner,
+            invite_code: owner.then(|| "INVITE123".to_string()),
+            channels: vec![
+                ChannelDetail {
+                    channel_id: "c1".into(),
+                    name: "大厅".into(),
+                    position: 0,
+                    participants: vec![crate::api::MemberInfo {
+                        user_id: "u2".into(),
+                        name: "阿强".into(),
+                    }],
+                },
+                ChannelDetail {
+                    channel_id: "c2".into(),
+                    name: "二队".into(),
+                    position: 1,
+                    participants: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    fn main_state() -> UiState {
+        let mut s = identity_state();
+        s.page = Page::Main;
+        s.domains = vec![domain("d1", "开黑基地", false), domain("d2", "nbspeak", true)];
+        s.selected_domain_id = Some("d1".into());
+        s.detail = Some(detail_with_channels(false));
+        s
+    }
 
     #[test]
-    fn ui_join_defaults() {
+    fn default_page_is_identity_setup_with_no_identity() {
         let s = UiState::default();
-        assert_eq!(s.page, Page::Join);
-        assert_eq!(s.token_url_text(), "http://127.0.0.1:8787");
-        assert_eq!(s.room_text(), "");
-        assert_eq!(s.nickname_text(), "");
-        assert!(s.errors.is_empty());
-        assert!(!s.joining);
-        assert!(s.snapshot.is_none());
-        assert_eq!(s.ended_reason, None);
+        assert_eq!(s.page, Page::IdentitySetup);
+        assert!(s.user_id.is_none());
+        assert!(s.token.is_none());
+        assert!(!s.joining_channel_id.is_some());
     }
 
     #[test]
-    fn ui_join_blank_inputs_are_rejected_with_field_errors() {
+    fn register_result_saves_identity_and_enters_main() {
         let mut s = UiState::default();
-        s.set_room("   ");
-        s.set_nickname("\t\n");
-        let req = s.submit();
-        assert!(req.is_none(), "空白输入不得提交");
-        assert!(!s.joining, "校验失败不得进入加入中");
-        assert_eq!(s.errors.token_url, None);
-        assert_eq!(s.errors.room.as_deref(), Some("房间名不能为空"));
-        assert_eq!(s.errors.nickname.as_deref(), Some("昵称不能为空"));
-    }
-
-    #[test]
-    fn ui_join_invalid_url_is_rejected() {
-        for bad in [
-            "",
-            "   ",
-            "not-a-url",
-            "example.com",
-            "ftp://example.com",
-            "ws://127.0.0.1:7880",
-            "http://",
-            "https://",
-        ] {
-            let err = validate_token_url(bad).expect_err(&format!("必须拒绝 URL: {bad:?}"));
-            assert!(
-                err.contains("token 服务地址"),
-                "错误提示应指向 token 服务地址字段：{err}"
-            );
-        }
-        for good in [
-            "http://127.0.0.1:8787",
-            "https://voice.example.com",
-            "https://voice.example.com:8443/base?x=1",
-            "  http://127.0.0.1:8787  ",
-        ] {
-            assert!(validate_token_url(good).is_ok(), "必须接受 URL: {good:?}");
-        }
-        assert_eq!(
-            validate_token_url("  http://127.0.0.1:8787  ").unwrap(),
-            "http://127.0.0.1:8787"
-        );
-    }
-
-    #[test]
-    fn ui_join_overlong_room_33_chars_is_rejected() {
-        let mut s = UiState::default();
-        s.set_nickname("小明");
-        s.set_room("a".repeat(33));
-        assert!(s.submit().is_none());
-        assert_eq!(s.errors.room.as_deref(), Some("房间名不能超过 32 个字符"));
-        assert!(!s.joining);
-
-        // 边界：32 个 Unicode 标量（多字节字符按标量计数）合法
-        s.set_room("房".repeat(32));
-        assert!(validate_room(&"房".repeat(32)).is_ok());
-        let req = s.submit().expect("32 字符房间名必须通过");
-        assert_eq!(req.room.chars().count(), 32);
-        assert!(s.errors.is_empty());
-        assert!(s.joining);
-
-        // 33 个多字节字符同样超长
-        assert!(validate_room(&"房".repeat(33)).is_err());
-    }
-
-    #[test]
-    fn ui_join_overlong_nickname_25_chars_is_rejected() {
-        let mut s = UiState::default();
-        s.set_room("开黑一队");
-        s.set_nickname("昵".repeat(25));
-        assert!(s.submit().is_none());
-        assert_eq!(s.errors.nickname.as_deref(), Some("昵称不能超过 24 个字符"));
-        assert!(!s.joining);
-
-        // 边界：24 个字符（含多字节）合法
-        s.set_nickname("昵".repeat(24));
-        let req = s.submit().expect("24 字符昵称必须通过");
-        assert_eq!(req.nickname.chars().count(), 24);
-        assert!(s.errors.is_empty());
-        assert!(s.joining);
-        assert!(validate_nickname(&"a".repeat(25)).is_err());
-    }
-
-    #[test]
-    fn ui_join_trims_whitespace_before_submit() {
-        let mut s = UiState::default();
-        s.set_token_url("  http://127.0.0.1:8787  ");
-        s.set_room("  开黑一队  ");
-        s.set_nickname("\t 小明 \n");
-        let req = s.submit().expect("裁剪后合法，必须通过");
-        assert_eq!(
-            req,
-            JoinRequest {
-                token_base: "http://127.0.0.1:8787".to_string(),
-                room: "开黑一队".to_string(),
-                nickname: "小明".to_string(),
+        let store = std::sync::Arc::new(std::sync::Mutex::new(None::<StoredIdentity>));
+        #[derive(Clone)]
+        struct SharedStore(std::sync::Arc<std::sync::Mutex<Option<StoredIdentity>>>);
+        impl IdentityStore for SharedStore {
+            fn load(&self) -> Result<Option<StoredIdentity>, String> {
+                Ok(self.0.lock().unwrap().clone())
             }
-        );
-        assert!(s.joining, "校验通过后进入加入中");
-        assert!(s.errors.is_empty());
+            fn save(&self, id: &StoredIdentity) -> Result<(), String> {
+                *self.0.lock().unwrap() = Some(id.clone());
+                Ok(())
+            }
+            fn clear(&self) -> Result<(), String> {
+                *self.0.lock().unwrap() = None;
+                Ok(())
+            }
+        }
+        s.set_identity_store(Box::new(SharedStore(std::sync::Arc::clone(&store))));
+        s.set_identity_input(" 小明 ");
+        s.submit_identity();
+        assert!(s.identity_submitting);
+        s.apply_register_result(Ok(RegisteredIdentity {
+            user_id: "u1".into(),
+            nickname: "小明".into(),
+            token: "tok".into(),
+        }));
+        assert_eq!(s.page, Page::Main);
+        assert!(!s.identity_submitting);
+        assert_eq!(s.user_id.as_deref(), Some("u1"));
+        assert_eq!(s.nickname, "小明");
+        assert_eq!(store.lock().unwrap().as_ref().unwrap().token, "tok");
     }
 
     #[test]
-    fn ui_join_joining_disables_resubmit() {
+    fn invalid_identity_input_is_rejected_locally() {
         let mut s = UiState::default();
-        s.set_room("开黑一队");
-        s.set_nickname("小明");
-        assert!(s.submit().is_some());
-        assert!(s.joining);
-        assert!(s.submit().is_none(), "加入中不得重复提交");
-        s.cancel_joining();
-        assert!(!s.joining);
-        assert!(s.submit().is_some(), "取消加入中后可以再次提交");
+        s.set_identity_input("   ");
+        s.submit_identity();
+        assert!(!s.identity_submitting);
+        assert_eq!(s.identity_error.as_deref(), Some("昵称不能为空"));
+        s.set_identity_input("昵".repeat(25));
+        s.submit_identity();
+        assert!(s.identity_error.as_deref().unwrap().contains("24"));
     }
 
     #[test]
-    fn ui_join_field_error_clears_after_fix() {
-        let mut s = UiState::default();
-        s.set_token_url("ftp://bad");
-        s.set_room("");
-        s.set_nickname("");
-        assert!(s.submit().is_none());
-        assert!(s.errors.token_url.is_some());
-        assert!(s.errors.room.is_some());
-        assert!(s.errors.nickname.is_some());
-
-        s.set_room("开黑一队");
-        s.on_room_edited();
-        assert_eq!(s.errors.room, None, "修正后的字段错误应消失");
-        assert!(s.errors.nickname.is_some(), "其他字段错误保留");
-
-        s.set_nickname("小明");
-        s.on_nickname_edited();
-        assert_eq!(s.errors.nickname, None);
-
-        s.set_token_url("http://127.0.0.1:8787");
-        s.on_token_url_edited();
-        assert!(s.errors.is_empty());
-        assert!(s.submit().is_some());
+    fn domains_result_selects_first_domain_and_lists_only_own() {
+        let mut s = identity_state();
+        s.apply_domains_result(Ok(vec![domain("d1", "开黑基地", false)]));
+        assert!(!s.domains_loading);
+        assert_eq!(s.selected_domain_id.as_deref(), Some("d1"));
+        assert!(s.detail_loading);
+        s.apply_domain_detail_result("d1", Ok(detail_with_channels(false)));
+        assert!(!s.detail_loading);
+        assert_eq!(s.detail.as_ref().unwrap().channels.len(), 2);
     }
 
     #[test]
-    fn ui_join_editing_before_first_submit_shows_no_errors() {
-        let mut s = UiState::default();
-        s.set_room("x");
-        s.on_room_edited();
-        assert!(s.errors.is_empty(), "未提交前编辑不应打扰用户");
+    fn avatar_char_uppercases_first_unicode_char() {
+        assert_eq!(domain_avatar_char("nbspeak"), "N");
+        assert_eq!(domain_avatar_char("开黑基地"), "开");
+        assert_eq!(domain_avatar_char(""), "?");
     }
 
     #[test]
-    fn ui_join_end_session_records_reason() {
-        let mut s = UiState::default();
-        s.apply_snapshot(connected_snapshot());
-        s.set_muted(true);
-        s.set_level(0.8);
-        s.set_warning(WARN_DENOISE_UNAVAILABLE);
-        s.end_session("连接超时");
-        assert_eq!(s.page, Page::Join);
+    fn domain_management_results_update_ui() {
+        let mut s = main_state();
+        // 创建频道
+        s.open_create_channel("d1");
+        s.apply_create_channel_result(Ok(ChannelInfo {
+            channel_id: "c3".into(),
+            name: "三队".into(),
+            position: 2,
+        }));
+        assert!(s.detail.as_ref().unwrap().channels.iter().any(|c| c.channel_id == "c3"));
+        // 重命名频道保持 id
+        s.open_rename_channel("c1");
+        s.apply_rename_channel_result(Ok(ChannelInfo {
+            channel_id: "c1".into(),
+            name: "主队".into(),
+            position: 0,
+        }));
+        assert_eq!(s.detail.as_ref().unwrap().channels[0].name, "主队");
+        // 重命名域更新头像与标题
+        s.open_rename_domain("d1");
+        s.apply_rename_domain_result(Ok(DomainSummary {
+            domain_id: "d1".into(),
+            name: "新域".into(),
+            role: "member".into(),
+            is_owner: false,
+        }));
+        assert_eq!(s.domains[0].name, "新域");
+        assert_eq!(s.detail.as_ref().unwrap().name, "新域");
+        // 轮换邀请码
+        s.open_confirm(ConfirmAction::RotateInvite {
+            domain_id: "d1".into(),
+            name: "新域".into(),
+        });
+        s.apply_rotate_invite_result(Ok("NEWCODE".into()));
+        assert_eq!(s.detail.as_ref().unwrap().invite_code.as_deref(), Some("NEWCODE"));
+        // 删除频道
+        s.open_confirm(ConfirmAction::DeleteChannel {
+            channel_id: "c3".into(),
+            name: "三队".into(),
+        });
+        s.apply_delete_channel_result("c3", Ok(()));
+        assert!(!s.detail.as_ref().unwrap().channels.iter().any(|c| c.channel_id == "c3"));
+    }
+
+    #[test]
+    fn delete_current_channel_clears_voice_state() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        assert!(s.is_joined());
+        s.request_delete_channel("c1");
+        s.apply_delete_channel_result("c1", Ok(()));
+        assert!(!s.is_joined());
         assert!(s.snapshot.is_none());
-        assert!(!s.local_muted);
-        assert_eq!(s.level, 0.0);
-        assert!(s.warnings.is_empty());
-        assert_eq!(s.ended_reason.as_deref(), Some("连接超时"));
-        assert_eq!(s.threshold, THRESHOLD_DEFAULT, "门限作为本机偏好保留");
-    }
-
-    // ================= 房间页状态 =================
-
-    #[test]
-    fn ui_room_apply_snapshot_switches_page_and_tracks_members() {
-        let mut s = UiState::default();
-        s.set_joining(true);
-        s.apply_snapshot(connected_snapshot());
-        assert_eq!(s.page, Page::Room);
-        assert!(!s.joining);
-        assert_eq!(s.members().len(), 3);
-        assert_eq!(s.members()[0].name, "小明");
-        assert!(s.members()[0].is_local);
-
-        // 成员增加
-        let mut members = room_members();
-        members.push(member("remote-3", "大壮", false, false, false));
-        s.apply_snapshot(snapshot("开黑一队", ConnectionState::Connected, members));
-        assert_eq!(s.members().len(), 4);
-        assert_eq!(s.members()[3].name, "大壮");
-
-        // 成员删除
-        let members: Vec<Member> = s
-            .members()
-            .iter()
-            .filter(|m| m.identity != "remote-2")
-            .cloned()
-            .collect();
-        s.apply_snapshot(snapshot("开黑一队", ConnectionState::Connected, members));
-        assert_eq!(s.members().len(), 3);
-        assert!(s.members().iter().all(|m| m.name != "小美"));
+        assert_eq!(s.master_volume, 100);
     }
 
     #[test]
-    fn ui_room_snapshot_carries_mute_and_speaking_flags() {
-        let snap = snapshot(
-            "开黑一队",
+    fn leaving_domain_removes_it_and_selects_remaining() {
+        let mut s = main_state();
+        s.request_leave_domain("d1");
+        s.apply_remove_domain_result("d1", Ok(()));
+        assert_eq!(s.domains.len(), 1);
+        assert_eq!(s.selected_domain_id.as_deref(), Some("d2"));
+        assert!(s.detail.is_none());
+    }
+
+    #[test]
+    fn copy_operations_record_clipboard_and_feedback() {
+        let mut s = main_state();
+        s.copy_domain_name("d1");
+        assert_eq!(s.last_copied.as_deref(), Some("开黑基地"));
+        assert!(s.show_copied());
+        assert!(s.menu.is_none());
+        // 普通成员没有邀请码复制（但这里 detail 无 invite_code）
+        s.copy_invite_code();
+        assert_eq!(s.last_copied.as_deref(), Some("开黑基地"));
+        // 域主可以复制邀请码
+        s.detail = Some(detail_with_channels(true));
+        s.copy_invite_code();
+        assert_eq!(s.last_copied.as_deref(), Some("INVITE123"));
+        s.copy_channel_name("c2");
+        assert_eq!(s.last_copied.as_deref(), Some("二队"));
+    }
+
+    #[test]
+    fn menu_is_mutually_exclusive_and_does_not_change_domain_or_join() {
+        let mut s = main_state();
+        s.open_domain_menu("d1");
+        assert!(s.is_domain_menu_open("d1"));
+        assert_eq!(s.selected_domain_id.as_deref(), Some("d1"));
+        assert!(!s.is_joined());
+        s.open_channel_menu("c1");
+        assert!(!s.is_domain_menu_open("d1"));
+        assert!(s.is_channel_menu_open("c1"));
+        assert_eq!(s.selected_domain_id.as_deref(), Some("d1"));
+        assert!(!s.is_joined());
+        s.close_menu();
+        assert!(s.menu.is_none());
+    }
+
+    #[test]
+    fn modal_validation_rejects_blank_and_long_names() {
+        let mut s = main_state();
+        s.open_create_channel("d1");
+        if let Some(ModalState::CreateChannel { name, .. }) = &mut s.modal {
+            name.text = "   ".into();
+        }
+        s.submit_create_channel();
+        assert!(s.modal.as_ref().unwrap().error().unwrap().contains("不能为空"));
+        s.open_rename_domain("d1");
+        if let Some(ModalState::RenameDomain { name, .. }) = &mut s.modal {
+            name.text = "域".repeat(33);
+        }
+        s.submit_rename_domain();
+        assert!(s.modal.as_ref().unwrap().error().unwrap().contains("32"));
+        // 取消确认无变化
+        s.request_rotate_invite("d1");
+        s.close_modal();
+        assert!(s.detail.as_ref().unwrap().invite_code.is_none());
+    }
+
+    #[test]
+    fn unauthorized_clears_identity_session_and_returns_to_setup() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        s.set_identity_store(Box::new(crate::identity_store::MemoryIdentityStore::new()));
+        s.handle_unauthorized();
+        assert_eq!(s.page, Page::IdentitySetup);
+        assert!(s.user_id.is_none());
+        assert!(s.token.is_none());
+        assert!(s.domains.is_empty());
+        assert!(s.detail.is_none());
+        assert!(s.session.is_none());
+        assert!(s.snapshot.is_none());
+        assert_eq!(s.identity_error.as_deref(), Some("本机身份已失效"));
+        assert!(s.menu.is_none() && s.modal.is_none());
+    }
+
+    #[test]
+    fn settings_open_and_back_preserve_domain_and_voice() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        s.open_settings();
+        assert_eq!(s.page, Page::Settings);
+        assert!(s.is_joined(), "打开设置不中断语音");
+        assert_eq!(s.settings_nickname_text(), "小明");
+        s.back_to_main();
+        assert_eq!(s.page, Page::Main);
+        assert!(s.is_joined());
+        assert_eq!(s.selected_domain_id.as_deref(), Some("d1"));
+    }
+
+    #[test]
+    fn settings_nickname_updates_everywhere_and_syncs_session() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        s.open_settings();
+        s.set_settings_nickname(" 新昵称 ");
+        s.settings_saving = true;
+        s.apply_settings_nickname_result(Ok(Profile {
+            user_id: "u1".into(),
+            nickname: "新昵称".into(),
+        }));
+        assert_eq!(s.nickname, "新昵称");
+        assert_eq!(s.settings_nickname_text(), "新昵称");
+        assert_eq!(s.settings_status.as_deref(), Some("已保存"));
+        let local = s.members().iter().find(|m| m.is_local).unwrap();
+        assert_eq!(local.name, "新昵称");
+        // 命令通道收到 SetLocalName（会话线程可能已因测试桩退出，此处仅验证不 panic）
+        assert!(!s.settings_saving);
+    }
+
+    #[test]
+    fn reset_identity_cancels_nothing_confirm_clears_local() {
+        let mut s = main_state();
+        s.request_reset_identity();
+        assert!(matches!(s.modal, Some(ModalState::Confirm { action: ConfirmAction::ResetIdentity, .. })));
+        s.apply_delete_identity_result(Ok(()));
+        assert_eq!(s.page, Page::IdentitySetup);
+        assert!(s.user_id.is_none());
+        assert!(s.token.is_none());
+        assert!(s.domains.is_empty());
+        assert!(s.member_volumes.is_empty());
+        assert_eq!(s.master_volume, 100);
+    }
+
+    #[test]
+    fn join_voice_and_switch_channel_flow() {
+        let mut s = main_state();
+        s.session = Some(fake_session());
+        s.apply_session_event(SessionEvent::Entered(snapshot(
+            "c1",
             ConnectionState::Connected,
             vec![
-                member("local-1", "小明", true, true, false),
-                member("remote-1", "阿强", false, false, true),
+                member("u1", "小明", true, false, false),
+                member("u2", "阿强", false, false, false),
             ],
-        );
-        let mut s = UiState::default();
-        s.apply_snapshot(snap);
-        assert!(s.members()[0].muted, "本机静音标记来自快照");
-        assert!(s.members()[1].speaking, "说话高亮标记来自快照");
-        assert!(!s.members()[1].muted);
+        )));
+        assert!(s.is_joined());
+        assert_eq!(s.joined_channel_id.as_deref(), Some("c1"));
+        assert_eq!(s.members().len(), 2);
+        // 语音中切到另一频道：先等待离开再进入（pending_join_channel）
+        s.join_channel("c2");
+        assert_eq!(s.joining_channel_id.as_deref(), Some("c2"));
+        assert_eq!(s.pending_join_channel.as_deref(), Some("c2"));
+        // 离开完成 → 触发目标进入（不会发网络请求直到真实会话线程）
+        let ended = s.apply_session_event(SessionEvent::Ended(EndReason::Left));
+        assert!(!ended, "切换频道不是最终结束");
+        assert_eq!(s.joining_channel_id.as_deref(), Some("c2"));
     }
 
     #[test]
-    fn ui_room_reconnecting_derives_warning_and_keeps_members() {
-        let mut s = UiState::default();
-        s.apply_snapshot(connected_snapshot());
-        assert!(!s.is_reconnecting());
-        assert!(s.active_warnings().is_empty());
+    fn join_disabled_while_joining() {
+        let mut s = main_state();
+        s.joining_channel_id = Some("c1".into());
+        s.join_channel("c2");
+        assert_eq!(s.joining_channel_id.as_deref(), Some("c1"));
+    }
 
-        let mut snap = connected_snapshot();
-        snap.connection = ConnectionState::Reconnecting;
+    #[test]
+    fn leave_clears_voice_and_resets_master_volume() {
+        let mut s = main_state();
+        s.set_member_volume("u2", 40);
+        s.set_master_volume(30);
+        s.toggle_join_for_test("c1");
+        assert!(s.is_joined());
+        s.session = None;
+        s.leave_voice();
+        assert!(!s.is_joined());
+        assert!(s.snapshot.is_none());
+        assert_eq!(s.master_volume, 100);
+        assert_eq!(s.member_volume("u2"), 40, "成员音量跨会话保留");
+    }
+
+    #[test]
+    fn session_end_reason_and_unauthorized_paths() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        let ended = s.apply_session_event(SessionEvent::Ended(EndReason::TokenFailed(
+            "无法连接".into(),
+        )));
+        assert!(ended);
+        assert!(!s.is_joined());
+        assert_eq!(s.ended_reason.as_deref(), Some("无法连接"));
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        s.apply_session_event(SessionEvent::Ended(EndReason::Unauthorized));
+        assert_eq!(s.page, Page::IdentitySetup);
+        assert!(s.token.is_none());
+        assert_eq!(s.identity_error.as_deref(), Some("本机身份已失效"));
+    }
+
+    #[test]
+    fn speaking_highlight_only_from_active_speakers_snapshot() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        assert!(!s.members().iter().any(|m| m.speaking));
+        let mut snap = snapshot(
+            "c1",
+            ConnectionState::Connected,
+            vec![
+                member("u1", "小明", true, false, false),
+                member("u2", "阿强", false, false, true),
+            ],
+        );
+        snap.connection_quality = ConnectionQuality::Good;
+        s.apply_session_event(SessionEvent::Snapshot(snap));
+        assert!(s.members().iter().any(|m| m.name == "阿强" && m.speaking));
+        assert_eq!(s.connection_quality(), ConnectionQuality::Good);
+    }
+
+    #[test]
+    fn local_meter_level_drives_fill_without_server_events() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        let mut snap = snapshot(
+            "c1",
+            ConnectionState::Connected,
+            vec![member("u1", "小明", true, false, false)],
+        );
+        snap.meter_db = dbfs_from_level(0.6);
+        s.apply_snapshot(snap);
+        assert!((s.level - 0.6).abs() < 1e-3);
+        s.apply_muted(true);
+        assert!(s.local_muted);
+        assert_eq!(s.level, 0.0);
+    }
+
+    #[test]
+    fn warnings_are_short_deduplicated_and_reconnect_derived() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+        s.apply_session_event(SessionEvent::Warning(
+            "降噪不可用：已回退为原始麦克风音频".into(),
+        ));
+        s.apply_session_event(SessionEvent::Warning("降噪不可用（详情）".into()));
+        s.apply_session_event(SessionEvent::Warning("麦克风不可用（设备）".into()));
+        let w = s.active_warnings();
+        assert_eq!(w, vec![WARN_DENOISE_UNAVAILABLE.to_string(), WARN_MIC_UNAVAILABLE.to_string()]);
+        let mut snap = snapshot("c1", ConnectionState::Reconnecting, vec![]);
+        snap.connection_quality = ConnectionQuality::Poor;
         s.apply_snapshot(snap);
         assert!(s.is_reconnecting());
-        assert_eq!(s.members().len(), 3, "重连中保留成员列表");
-        let warnings = s.active_warnings();
-        assert_eq!(warnings, vec![WARN_RECONNECTING.to_string()]);
-        assert!(warnings[0].contains("重连中"));
-
-        // 重连成功：自动派生的警告消失
-        s.apply_snapshot(connected_snapshot());
-        assert!(!s.is_reconnecting());
-        assert!(s.active_warnings().is_empty());
-    }
-
-    #[test]
-    fn ui_room_warnings_can_coexist_and_dedup() {
-        let mut s = UiState::default();
-        s.apply_snapshot(connected_snapshot());
-        s.set_warning(WARN_DENOISE_UNAVAILABLE);
-        s.set_warning(WARN_MIC_UNAVAILABLE);
-        s.set_warning(WARN_OUTPUT_UNAVAILABLE);
-        s.set_warning(WARN_DENOISE_UNAVAILABLE); // 重复忽略
-        s.set_warning("   "); // 空白忽略
-        let w = s.active_warnings();
-        assert_eq!(w.len(), 3, "多条警告可同时显示且去重");
-        assert_eq!(w[0], WARN_DENOISE_UNAVAILABLE);
-        assert_eq!(w[1], WARN_MIC_UNAVAILABLE);
-        assert_eq!(w[2], WARN_OUTPUT_UNAVAILABLE);
-        assert!(w[0].contains("降噪不可用"));
-        assert!(w[1].contains("麦克风不可用"));
-        assert!(w[2].contains("输出设备不可用"));
-
-        // 重连警告与显式警告并存
-        let mut snap = connected_snapshot();
-        snap.connection = ConnectionState::Reconnecting;
-        s.apply_snapshot(snap);
-        assert_eq!(s.active_warnings().len(), 4);
+        assert_eq!(s.active_warnings().len(), 3);
         assert!(s.active_warnings().contains(&WARN_RECONNECTING.to_string()));
-
-        s.remove_warning(WARN_MIC_UNAVAILABLE);
-        assert_eq!(s.warnings.len(), 2);
-        s.clear_warnings();
-        assert_eq!(s.active_warnings(), vec![WARN_RECONNECTING.to_string()]);
-
-        s.set_warnings(vec!["A".into(), "B".into(), "A".into()]);
-        assert_eq!(s.warnings, vec!["A".to_string(), "B".to_string()]);
     }
 
     #[test]
-    fn ui_room_threshold_range_and_step() {
-        assert_eq!(THRESHOLD_MIN, -60);
-        assert_eq!(THRESHOLD_MAX, -20);
-        assert_eq!(THRESHOLD_STEP, 1);
-        assert_eq!(THRESHOLD_DEFAULT, -40);
-
-        let mut s = UiState::default();
-        assert_eq!(s.threshold, -40);
-
-        assert_eq!(s.set_threshold(-100), -60, "低于下限夹取到 -60");
-        assert_eq!(s.set_threshold(0), -20, "高于上限夹取到 -20");
-        assert_eq!(s.set_threshold(-33), -33, "范围内原样接受");
-        assert_eq!(s.adjust_threshold(5), -28, "每步 1 dBFS");
-        assert_eq!(s.adjust_threshold(-1), -29);
-        assert_eq!(s.adjust_threshold(100), -20, "步进不越过上限");
-        assert_eq!(s.adjust_threshold(-1000), -60, "步进不越过下限");
+    fn volume_settings_clamp_step_and_persist() {
+        let mut s = main_state();
+        s.set_master_volume(150);
+        assert_eq!(s.master_volume, 100);
+        s.set_master_volume(35);
+        assert_eq!(s.master_volume, 35);
+        s.set_member_volume("u2", 255);
+        assert_eq!(s.member_volume("u2"), 200);
+        let root = std::env::temp_dir().join(format!("nbspeak-state-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        s.set_prefs_root(root.clone());
+        s.set_member_volume("u2", 40);
+        let loaded = AudioPrefs::load(&root);
+        assert_eq!(loaded.volume_for("u2"), 40);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn ui_room_mute_toggle() {
-        let mut s = UiState::default();
-        assert!(!s.local_muted);
-        assert!(s.toggle_muted());
-        assert!(s.local_muted);
-        assert!(!s.toggle_muted());
-        assert!(!s.local_muted);
-        s.set_muted(true);
-        assert!(s.local_muted);
+    fn update_only_available_in_settings_without_voice() {
+        let mut s = main_state();
+        s.page = Page::Settings;
+        assert!(s.can_check_update());
+        s.toggle_join_for_test("c1");
+        assert!(!s.can_check_update());
+        assert!(s.update_blocked_in_voice());
+        s.apply_update_event(UpdateEvent::Failed("网络不可用".into()));
+        assert_eq!(s.update, UpdateStatus::Failed("网络不可用".into()));
     }
 
     #[test]
-    fn ui_room_level_is_clamped() {
-        let mut s = UiState::default();
-        assert_eq!(s.level, 0.0);
-        s.set_level(0.42);
-        assert_eq!(s.level, 0.42);
-        s.set_level(-3.0);
-        assert_eq!(s.level, 0.0);
-        s.set_level(9.0);
-        assert_eq!(s.level, 1.0);
-        s.set_level(f32::NAN);
-        assert_eq!(s.level, 0.0);
-        s.set_level(f32::INFINITY);
-        assert_eq!(s.level, 0.0);
+    fn detail_failure_keeps_existing_page_and_allows_retry() {
+        let mut s = main_state();
+        s.apply_domain_detail_result("d1", Err(ApiError::Network("网络不可用".into())));
+        assert_eq!(s.selected_domain_id.as_deref(), Some("d1"));
+        assert_eq!(s.detail.as_ref().unwrap().channels.len(), 2, "失败保留已有频道");
+        assert_eq!(s.main_error.as_deref(), Some("网络不可用"));
+        assert!(!s.detail_loading);
+        s.apply_domain_detail_result("d1", Ok(detail_with_channels(false)));
+        assert!(s.main_error.is_none(), "重试成功清除错误");
+        assert_eq!(s.detail.as_ref().unwrap().channels.len(), 2);
     }
 
     #[test]
-    fn ui_room_snapshot_syncs_mute_and_meter_level() {
-        let mut s = UiState::default();
+    fn polling_only_on_main_page() {
+        let mut s = main_state();
+        s.poll_tick();
+        assert_eq!(s.poll_requests, 1);
+        s.open_settings();
+        s.poll_tick();
+        assert_eq!(s.poll_requests, 1, "设置页停止轮询");
+        s.back_to_main();
+        s.apply_domain_detail_result("d1", Ok(detail_with_channels(false)));
+        s.poll_tick();
+        assert_eq!(s.poll_requests, 2);
+        // 语音中仍刷新详情（用于其他频道成员）
+        s.toggle_join_for_test("c1");
+        s.poll_tick();
+        assert_eq!(s.poll_requests, 3);
+    }
+}
+
+#[cfg(test)]
+impl UiState {
+    /// 测试辅助：构造一个无 AppHandle 的“已加入”状态（不启动真实会话线程）。
+    pub(crate) fn toggle_join_for_test(&mut self, channel_id: &str) {
         let mut snap = snapshot(
-            "开黑一队",
+            channel_id,
             ConnectionState::Connected,
             vec![
-                member("local-1", "小明", true, true, false),
-                member("remote-1", "阿强", false, false, false),
+                member("u1", "小明", true, false, false),
+                member("u2", "阿强", false, false, false),
             ],
         );
-        snap.meter_db = dbfs_from_level(0.72); // -16.8 dBFS
-        s.apply_snapshot(snap);
-        assert!(s.local_muted, "快照中本机静音标记同步到本机静音状态");
-        assert!((s.level - 0.72).abs() < 1e-4, "快照 meter_db 换算为 0..=1 电平：{}", s.level);
-
-        // 电平换算辅助：0.72 ↔ -16.8 dBFS
-        assert!((dbfs_from_level(0.72) + 16.8).abs() < 1e-4);
-        assert!((level_from_dbfs(dbfs_from_level(0.72)) - 0.72).abs() < 1e-4);
-        assert_eq!(level_from_dbfs(-120.0), 0.0);
-        assert_eq!(level_from_dbfs(-60.0), 0.0);
-        assert_eq!(level_from_dbfs(0.0), 1.0);
-        assert_eq!(level_from_dbfs(f32::NAN), 0.0);
-
-        // 静音快照（默认 -120 dBFS）：本机静音同步为 false，电平归零
-        let quiet = snapshot(
-            "开黑一队",
-            ConnectionState::Connected,
-            vec![member("local-1", "小明", true, false, false)],
-        );
-        s.apply_snapshot(quiet);
-        assert!(!s.local_muted);
-        assert_eq!(s.level, 0.0);
+        snap.connection_quality = ConnectionQuality::Excellent;
+        self.apply_snapshot(snap);
+        self.session = Some(fake_session());
     }
+}
 
-    #[test]
-    fn ui_room_leave_clears_room_state() {
-        let mut s = UiState::default();
-        s.apply_snapshot(connected_snapshot());
-        s.set_muted(true);
-        s.set_level(0.7);
-        s.set_warning(WARN_MIC_UNAVAILABLE);
-        s.set_threshold(-30);
-        s.leave_room();
-        assert_eq!(s.page, Page::Join);
-        assert!(s.snapshot.is_none());
-        assert!(s.members().is_empty());
-        assert!(!s.local_muted);
-        assert_eq!(s.level, 0.0);
-        assert!(s.warnings.is_empty());
-        assert_eq!(s.threshold, -30, "门限本机偏好保留");
-        assert_eq!(s.ended_reason, None, "主动离开不写 Ended 原因");
-    }
+pub(crate) fn fake_session() -> SessionHandle {
+    SessionHandle::try_spawn(SessionOptions::new(
+        "http://127.0.0.1:1",
+        "test-channel",
+        "test-token",
+    ))
+    .expect("启动会话线程")
 }

@@ -16,11 +16,18 @@ use super::resample::Resampler;
 /// 每路缓冲容量：200ms @ 48 kHz = 9600 采样。
 pub const MIX_BUFFER_SAMPLES: usize = 9600;
 
+#[derive(Debug)]
+struct MixerSource {
+    samples: VecDeque<f32>,
+    gain: f32,
+}
+
 /// 有界混音器。`K` 为轨道键（会话层使用轨道 SID）。
 #[derive(Debug)]
 pub struct Mixer<K: Ord> {
-    sources: BTreeMap<K, VecDeque<f32>>,
+    sources: BTreeMap<K, MixerSource>,
     capacity: usize,
+    master_gain: f32,
 }
 
 impl<K: Ord> Mixer<K> {
@@ -29,7 +36,33 @@ impl<K: Ord> Mixer<K> {
         Mixer {
             sources: BTreeMap::new(),
             capacity,
+            master_gain: 1.0,
         }
+    }
+
+    /// 设置某一路源增益（clamp 到 0.0..=2.0）。
+    pub fn set_source_gain(&mut self, key: &K, gain: f32) -> bool {
+        let gain = if gain.is_finite() { gain.clamp(0.0, 2.0) } else { 0.0 };
+        if let Some(src) = self.sources.get_mut(key) {
+            src.gain = gain;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 读取某一路源增益。
+    pub fn source_gain(&self, key: &K) -> Option<f32> {
+        self.sources.get(key).map(|s| s.gain)
+    }
+
+    /// 设置整体输出增益（clamp 到 0.0..=1.0）。
+    pub fn set_master_gain(&mut self, gain: f32) {
+        self.master_gain = if gain.is_finite() { gain.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
+    pub fn master_gain(&self) -> f32 {
+        self.master_gain
     }
 
     /// 每路缓冲容量。
@@ -45,7 +78,13 @@ impl<K: Ord> Mixer<K> {
     /// 添加一个源；已存在时返回 false（不重复添加）。
     pub fn add_source(&mut self, key: K) -> bool {
         self.sources
-            .insert(key, VecDeque::with_capacity(self.capacity))
+            .insert(
+                key,
+                MixerSource {
+                    samples: VecDeque::with_capacity(self.capacity),
+                    gain: 1.0,
+                },
+            )
             .is_none()
     }
 
@@ -56,12 +95,12 @@ impl<K: Ord> Mixer<K> {
 
     /// 某路的当前缓冲长度（测试用）。
     pub fn buffered(&self, key: &K) -> Option<usize> {
-        self.sources.get(key).map(VecDeque::len)
+        self.sources.get(key).map(|s| s.samples.len())
     }
 
     /// 全部源的缓冲采样总数。
     pub fn total_buffered(&self) -> usize {
-        self.sources.values().map(VecDeque::len).sum()
+        self.sources.values().map(|s| s.samples.len()).sum()
     }
 
     /// 向某路写入采样；超过容量时从队首丢弃多余采样（只影响该路）。
@@ -69,10 +108,10 @@ impl<K: Ord> Mixer<K> {
         let Some(buf) = self.sources.get_mut(key) else {
             return;
         };
-        buf.extend(samples.iter().copied());
-        if buf.len() > self.capacity {
-            let overflow = buf.len() - self.capacity;
-            buf.drain(..overflow);
+        buf.samples.extend(samples.iter().copied());
+        if buf.samples.len() > self.capacity {
+            let overflow = buf.samples.len() - self.capacity;
+            buf.samples.drain(..overflow);
         }
     }
 
@@ -81,15 +120,15 @@ impl<K: Ord> Mixer<K> {
         self.sources.clear();
     }
 
-    /// 混合 `out.len()` 个采样到 `out`：每路各弹出 1 个采样（空则贡献 0）求和，
-    /// 结果 clamp 到 [-1.0, 1.0]。
+    /// 混合 `out.len()` 个采样到 `out`：每路采样乘该路增益后求和，
+    /// 再乘整体增益，结果 clamp 到 [-1.0, 1.0]。
     pub fn mix_into(&mut self, out: &mut [f32]) {
         for slot in out.iter_mut() {
             let mut sum = 0.0f32;
-            for buf in self.sources.values_mut() {
-                sum += buf.pop_front().unwrap_or(0.0);
+            for src in self.sources.values_mut() {
+                sum += src.samples.pop_front().unwrap_or(0.0) * src.gain;
             }
-            *slot = sum.clamp(-1.0, 1.0);
+            *slot = (sum * self.master_gain).clamp(-1.0, 1.0);
         }
     }
 }
@@ -640,4 +679,72 @@ mod tests {
 
     /// 冒烟测试写入的静音采样数（20ms @ 48 kHz）。
     const FRAME_LEN_FOR_SMOKE: usize = 960;
+
+    #[test]
+    fn per_source_gain_scales_only_that_source() {
+        let mut m = mixer();
+        m.add_source("a".into());
+        m.add_source("b".into());
+        m.push(&"a".into(), &[0.5, 0.5]);
+        m.push(&"b".into(), &[0.5, 0.5]);
+        assert!(m.set_source_gain(&"a".into(), 0.5));
+        assert!(!m.set_source_gain(&"missing".into(), 0.5));
+        let mut out = vec![0.0; 2];
+        m.mix_into(&mut out);
+        assert!((out[0] - 0.75).abs() < 1e-6, "0.5*0.5 + 0.5 = 0.75，实际 {}", out[0]);
+        // 0% 静音该源
+        m.set_source_gain(&"a".into(), 0.0);
+        m.push(&"a".into(), &[0.8]);
+        m.push(&"b".into(), &[0.2]);
+        let mut out = vec![0.0; 1];
+        m.mix_into(&mut out);
+        assert!((out[0] - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn master_gain_scales_all_sources_and_zero_is_silent() {
+        let mut m = mixer();
+        m.add_source("a".into());
+        m.add_source("b".into());
+        m.push(&"a".into(), &[0.4]);
+        m.push(&"b".into(), &[0.2]);
+        m.set_master_gain(0.5);
+        let mut out = vec![0.0; 1];
+        m.mix_into(&mut out);
+        assert!((out[0] - 0.3).abs() < 1e-6);
+        // 0% 仍消费缓冲但输出静音
+        m.set_master_gain(0.0);
+        m.push(&"a".into(), &[0.4]);
+        let mut out = vec![1.0; 1];
+        m.mix_into(&mut out);
+        assert_eq!(out[0], 0.0);
+        assert_eq!(m.buffered(&"a".into()), Some(0), "0% 仍消费缓冲");
+        // 恢复后可继续播放
+        m.set_master_gain(1.0);
+        m.push(&"a".into(), &[0.6]);
+        m.push(&"b".into(), &[0.0]);
+        let mut out = vec![0.0; 1];
+        m.mix_into(&mut out);
+        assert!((out[0] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn two_hundred_percent_gain_clips_without_wrapping() {
+        let mut m = mixer();
+        m.add_source("a".into());
+        m.push(&"a".into(), &[0.8, -0.8]);
+        m.set_source_gain(&"a".into(), 2.0);
+        let mut out = vec![0.0; 2];
+        m.mix_into(&mut out);
+        assert_eq!(out[0], 1.0, "200% 正向削波");
+        assert_eq!(out[1], -1.0, "200% 负向削波不回绕");
+        assert_eq!(m.source_gain(&"a".into()), Some(2.0));
+        // 超范围夹取
+        m.set_source_gain(&"a".into(), 99.0);
+        assert_eq!(m.source_gain(&"a".into()), Some(2.0));
+        m.set_source_gain(&"a".into(), -5.0);
+        assert_eq!(m.source_gain(&"a".into()), Some(0.0));
+        m.set_master_gain(99.0);
+        assert_eq!(m.master_gain(), 1.0);
+    }
 }

@@ -1,5 +1,12 @@
 /target/
 /tools/
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 /crates/nbspeak-client/resources/gigaedge/bin/
 /crates/nbspeak-client/resources/gigaedge/lib/
 /crates/nbspeak-client/resources/gigaedge/include/

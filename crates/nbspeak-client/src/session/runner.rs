@@ -10,7 +10,7 @@
 //! [`SessionEvent::Ended`] 并让会话线程正常返回；线程退出前 runtime 被销毁，
 //! 所有残留 Tokio 任务随之取消。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use livekit::prelude::{
-    Participant, RemoteParticipant, RemoteTrack, Room, RoomEvent as LiveRoomEvent, RoomOptions,
-    TrackSource,
+    ConnectionQuality as LkConnectionQuality, Participant, RemoteParticipant, RemoteTrack, Room,
+    RoomEvent as LiveRoomEvent, RoomOptions, TrackSource,
 };
 use livekit::DisconnectReason;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -29,8 +29,8 @@ use crate::session::mic_link::MicSession;
 use crate::session::notices::WARN_OUTPUT_UNAVAILABLE;
 use crate::session::playback_link::PlaybackLink;
 use crate::session::snapshot::{
-    ConnectionState, DEFAULT_METER_DB, RemoteMemberState, RoomEvent, RoomSnapshot, RoomState,
-    apply_event, empty_state, snapshot as build_snapshot,
+    ConnectionQuality, ConnectionState, DEFAULT_METER_DB, RemoteMemberState, RoomEvent,
+    RoomSnapshot, RoomState, apply_event, empty_state, snapshot as build_snapshot,
 };
 use crate::session::token_client;
 
@@ -50,12 +50,46 @@ const METER_MIN_DB: f32 = -120.0;
 const METER_MAX_DB: f32 = 0.0;
 
 /// 发往会话线程的命令。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
     /// 离开房间：断开连接、清理资源并发送 `Ended(Left)`。
     Leave,
     /// 设置本机静音状态（写 `muted` 原子量并更新快照）。
     SetMuted(bool),
+    /// 整体输出音量（0..=100）。
+    SetMasterVolume(u8),
+    /// 成员单独音量（0..=200）。
+    SetMemberVolume { user_id: String, volume: u8 },
+    /// 修改当前 LiveKit 显示名。
+    SetLocalName(String),
+}
+
+/// 启动会话的初始参数。
+#[derive(Debug, Clone)]
+pub struct SessionOptions {
+    pub token_base: String,
+    pub channel_id: String,
+    pub token: String,
+    pub threshold_db: i32,
+    pub master_volume: u8,
+    pub member_volumes: BTreeMap<String, u8>,
+}
+
+impl SessionOptions {
+    pub fn new(
+        token_base: impl Into<String>,
+        channel_id: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
+        SessionOptions {
+            token_base: token_base.into(),
+            channel_id: channel_id.into(),
+            token: token.into(),
+            threshold_db: DEFAULT_THRESHOLD_DB,
+            master_volume: 100,
+            member_volumes: BTreeMap::new(),
+        }
+    }
 }
 
 /// 会话线程推送给 UI 的事件。
@@ -78,6 +112,8 @@ pub enum EndReason {
     Left,
     /// 获取令牌失败（可读原因，不含令牌内容）。
     TokenFailed(String),
+    /// 令牌请求返回 401：本机身份失效。
+    Unauthorized,
     /// 连接房间失败（可读原因）。
     ConnectFailed(String),
     /// 连接中断且无法恢复 / 被服务器断开（可读原因）。
@@ -104,31 +140,25 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     /// 启动名为 `nbspeak session` 的会话线程并返回句柄。
-    pub fn spawn(
-        token_base: impl Into<String>,
-        room: impl Into<String>,
-        nickname: impl Into<String>,
-    ) -> Self {
-        Self::try_spawn(token_base, room, nickname).expect("创建会话线程失败")
+    pub fn spawn(options: SessionOptions) -> Self {
+        Self::try_spawn(options).expect("创建会话线程失败")
     }
 
     /// 启动会话线程；线程创建失败时返回错误而不是 panic。
-    pub fn try_spawn(
-        token_base: impl Into<String>,
-        room: impl Into<String>,
-        nickname: impl Into<String>,
-    ) -> std::io::Result<Self> {
+    pub fn try_spawn(options: SessionOptions) -> std::io::Result<Self> {
         let (command_tx, command_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = std_mpsc::channel();
         let muted = Arc::new(AtomicBool::new(false));
-        let threshold_db = Arc::new(AtomicI32::new(DEFAULT_THRESHOLD_DB));
+        let threshold_db = Arc::new(AtomicI32::new(options.threshold_db.clamp(-60, -20)));
         let meter_db = Arc::new(AtomicU32::new(INITIAL_METER_DB.to_bits()));
         let mixer = Arc::new(Mutex::new(Mixer::<String>::new(MIX_BUFFER_SAMPLES)));
 
         let params = SessionParams {
-            token_base: token_base.into(),
-            room: room.into(),
-            nickname: nickname.into(),
+            token_base: options.token_base,
+            channel_id: options.channel_id,
+            token: options.token,
+            initial_master_volume: options.master_volume,
+            initial_member_volumes: options.member_volumes,
             commands: command_rx,
             events: event_tx,
             muted: Arc::clone(&muted),
@@ -180,6 +210,24 @@ impl SessionHandle {
     /// 写入门限（dBFS），下一帧采集处理即生效。
     pub fn set_threshold_db(&self, db: i32) {
         self.threshold_db.store(db, Ordering::Relaxed);
+    }
+
+    /// 设置整体输出音量（0..=100）。
+    pub fn set_master_volume(&self, volume: u8) -> bool {
+        self.send_command(SessionCommand::SetMasterVolume(volume))
+    }
+
+    /// 设置成员单独音量（0..=200）。
+    pub fn set_member_volume(&self, user_id: impl Into<String>, volume: u8) -> bool {
+        self.send_command(SessionCommand::SetMemberVolume {
+            user_id: user_id.into(),
+            volume,
+        })
+    }
+
+    /// 修改当前房间内本机显示名。
+    pub fn set_local_name(&self, name: impl Into<String>) -> bool {
+        self.send_command(SessionCommand::SetLocalName(name.into()))
     }
 
     /// 当前电平（dBFS）。
@@ -264,8 +312,10 @@ impl SessionHandle {
 /// 会话线程参数。
 struct SessionParams {
     token_base: String,
-    room: String,
-    nickname: String,
+    channel_id: String,
+    token: String,
+    initial_master_volume: u8,
+    initial_member_volumes: BTreeMap<String, u8>,
     commands: tokio_mpsc::UnboundedReceiver<SessionCommand>,
     events: std_mpsc::Sender<SessionEvent>,
     muted: Arc<AtomicBool>,
@@ -302,8 +352,10 @@ async fn close_room(room: &Room) {
 async fn run_session(params: SessionParams) {
     let SessionParams {
         token_base,
-        room: room_input,
-        nickname,
+        channel_id,
+        token,
+        initial_master_volume,
+        initial_member_volumes,
         mut commands,
         events,
         muted,
@@ -312,27 +364,66 @@ async fn run_session(params: SessionParams) {
         mixer,
     } = params;
 
-    // 1. 获取令牌（等待期间同样响应离开/关闭与静音命令）。
+    // 连接前也要处理音量/改名命令，避免 UI 操作丢失。
+    #[derive(Default)]
+    struct Pending {
+        master_volume: u8,
+        member_volumes: BTreeMap<String, u8>,
+        local_name: Option<String>,
+    }
+    let mut pending = Pending {
+        master_volume: initial_master_volume.min(100),
+        member_volumes: initial_member_volumes
+            .into_iter()
+            .map(|(k, v)| (k, v.min(200)))
+            .collect(),
+        local_name: None,
+    };
+
+    macro_rules! handle_pre_connect {
+        ($command:expr) => {
+            match $command {
+                Some(SessionCommand::SetMuted(value)) => {
+                    muted.store(value, Ordering::SeqCst);
+                }
+                Some(SessionCommand::SetMasterVolume(volume)) => {
+                    pending.master_volume = volume.min(100);
+                    mixer
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .set_master_gain(pending.master_volume as f32 / 100.0);
+                }
+                Some(SessionCommand::SetMemberVolume { user_id, volume }) => {
+                    pending.member_volumes.insert(user_id, volume.min(200));
+                }
+                Some(SessionCommand::SetLocalName(name)) => {
+                    pending.local_name = Some(name);
+                }
+                Some(SessionCommand::Leave) | None => {
+                    let _ = events.send(SessionEvent::Ended(EndReason::Left));
+                    return;
+                }
+            }
+        };
+    }
+
+    // 1. 获取令牌（等待期间同样响应离开/关闭与命令）。
     let token_result = {
-        let future = token_client::fetch_token(&token_base, &room_input, &nickname);
+        let future = token_client::fetch_token(&token_base, &channel_id, &token);
         tokio::pin!(future);
         loop {
             tokio::select! {
                 result = &mut future => break result,
-                command = commands.recv() => match command {
-                    Some(SessionCommand::SetMuted(value)) => {
-                        muted.store(value, Ordering::SeqCst);
-                    }
-                    Some(SessionCommand::Leave) | None => {
-                        let _ = events.send(SessionEvent::Ended(EndReason::Left));
-                        return;
-                    }
-                },
+                command = commands.recv() => handle_pre_connect!(command),
             }
         }
     };
     let connect_info = match token_result {
         Ok(info) => info,
+        Err(token_client::TokenClientError::Unauthorized) => {
+            let _ = events.send(SessionEvent::Ended(EndReason::Unauthorized));
+            return;
+        }
         Err(err) => {
             let _ = events.send(SessionEvent::Ended(EndReason::TokenFailed(
                 err.message().to_string(),
@@ -341,7 +432,7 @@ async fn run_session(params: SessionParams) {
         }
     };
 
-    // 2. 连接房间（等待期间同样响应离开/关闭与静音命令）。
+    // 2. 连接房间（等待期间同样响应离开/关闭与命令）。
     let connect_result = {
         let future = Room::connect(
             &connect_info.url,
@@ -352,15 +443,7 @@ async fn run_session(params: SessionParams) {
         loop {
             tokio::select! {
                 result = &mut future => break result,
-                command = commands.recv() => match command {
-                    Some(SessionCommand::SetMuted(value)) => {
-                        muted.store(value, Ordering::SeqCst);
-                    }
-                    Some(SessionCommand::Leave) | None => {
-                        let _ = events.send(SessionEvent::Ended(EndReason::Left));
-                        return;
-                    }
-                },
+                command = commands.recv() => handle_pre_connect!(command),
             }
         }
     };
@@ -384,6 +467,10 @@ async fn run_session(params: SessionParams) {
             PlaybackLink::new(Arc::clone(&mixer), None)
         }
     };
+    playback.set_master_volume(pending.master_volume);
+    for (user_id, volume) in &pending.member_volumes {
+        playback.set_member_volume(user_id, *volume);
+    }
     playback.reconcile_from_room(&room);
     let mut mic_session = match MicSession::start(
         &room,
@@ -401,20 +488,26 @@ async fn run_session(params: SessionParams) {
         }
     };
 
-    // 4. 建立初始状态：本机 + 连接时已在房间内的远端成员 + 本机静音/电平。
+    // 4. 建立初始状态：本机 + 连接时已在房间内的远端成员 + 本机静音/电平/连接质量。
     let local = room.local_participant();
     let local_identity = local.identity().as_str().to_string();
-    let local_name = local.name();
+    let mut local_name = local.name();
+    if let Some(name) = pending.local_name.clone() {
+        let _ = local.set_name(name.clone()).await;
+        local_name = name;
+    }
     let remote = collect_remote_roster(&room);
     let local_muted = muted.load(Ordering::SeqCst);
     let initial_meter = sanitize_meter_db(f32::from_bits(meter_db.load(Ordering::Relaxed)));
+    let initial_quality = map_connection_quality(local.connection_quality());
     let mut state = SessionState::new(
         room.name(),
-        local_identity,
+        local_identity.clone(),
         local_name,
         remote,
         local_muted,
         initial_meter,
+        initial_quality,
     );
 
     if events
@@ -443,7 +536,7 @@ async fn run_session(params: SessionParams) {
                     ));
                     break;
                 };
-                match handle_live_event(event, &room, &mut state, &muted, &mut playback) {
+                match handle_live_event(event, &room, &local_identity, &mut state, &muted, &mut playback) {
                     LiveAction::None => {}
                     LiveAction::Snapshot(snapshot) => {
                         if events.send(SessionEvent::Snapshot(snapshot)).is_err() {
@@ -467,6 +560,24 @@ async fn run_session(params: SessionParams) {
                         muted.store(value, Ordering::SeqCst);
                     }
                     let snapshot = state.apply(SessionInput::SetMuted(value));
+                    if events.send(SessionEvent::Snapshot(snapshot)).is_err() {
+                        break;
+                    }
+                }
+                Some(SessionCommand::SetMasterVolume(volume)) => {
+                    let volume = volume.min(100);
+                    pending.master_volume = volume;
+                    playback.set_master_volume(volume);
+                }
+                Some(SessionCommand::SetMemberVolume { user_id, volume }) => {
+                    let volume = volume.min(200);
+                    pending.member_volumes.insert(user_id.clone(), volume);
+                    playback.set_member_volume(&user_id, volume);
+                }
+                Some(SessionCommand::SetLocalName(name)) => {
+                    pending.local_name = Some(name.clone());
+                    let _ = local.set_name(name.clone()).await;
+                    let snapshot = state.apply(SessionInput::LocalNameChanged { name });
                     if events.send(SessionEvent::Snapshot(snapshot)).is_err() {
                         break;
                     }
@@ -517,9 +628,19 @@ enum LiveAction {
 }
 
 /// 把 LiveKit 房间事件映射为会话状态机输入并返回对应动作。
+fn map_connection_quality(quality: LkConnectionQuality) -> ConnectionQuality {
+    match quality {
+        LkConnectionQuality::Excellent => ConnectionQuality::Excellent,
+        LkConnectionQuality::Good => ConnectionQuality::Good,
+        LkConnectionQuality::Poor => ConnectionQuality::Poor,
+        LkConnectionQuality::Lost => ConnectionQuality::Lost,
+    }
+}
+
 fn handle_live_event(
     event: LiveRoomEvent,
     room: &Room,
+    local_identity: &str,
     state: &mut SessionState,
     muted: &AtomicBool,
     playback: &mut PlaybackLink,
@@ -580,6 +701,18 @@ fn handle_live_event(
             LiveAction::Snapshot(
                 state.apply(SessionInput::ActiveSpeakersChanged { identities }),
             )
+        }
+        LiveRoomEvent::ConnectionQualityChanged {
+            participant,
+            quality,
+        } => {
+            if participant.identity().as_str() == local_identity {
+                LiveAction::Snapshot(state.apply(SessionInput::ConnectionQualityChanged(
+                    map_connection_quality(quality),
+                )))
+            } else {
+                LiveAction::None
+            }
         }
         LiveRoomEvent::Reconnecting => {
             LiveAction::Snapshot(state.apply(SessionInput::Reconnecting))
@@ -733,6 +866,10 @@ enum SessionInput {
         remote: Vec<RemoteMemberState>,
     },
     SetMuted(bool),
+    LocalNameChanged {
+        name: String,
+    },
+    ConnectionQualityChanged(ConnectionQuality),
 }
 
 /// 会话状态机：持有权威房间状态与本机 identity，把输入归并为最新快照。
@@ -742,6 +879,7 @@ struct SessionState {
 }
 
 impl SessionState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         room_name: impl Into<String>,
         local_identity: String,
@@ -749,6 +887,7 @@ impl SessionState {
         remote: Vec<RemoteMemberState>,
         local_muted: bool,
         meter_db: f32,
+        connection_quality: ConnectionQuality,
     ) -> Self {
         let mut room = empty_state(room_name);
         room = apply_event(
@@ -771,6 +910,7 @@ impl SessionState {
             );
         }
         room = room.with_meter_db(meter_db);
+        room = room.with_connection_quality(connection_quality);
         Self {
             room,
             local_identity,
@@ -838,6 +978,16 @@ impl SessionState {
                     RoomEvent::TrackUnmuted { identity }
                 };
                 self.room = apply_event(&self.room, &event);
+            }
+            SessionInput::LocalNameChanged { name } => {
+                let identity = self.local_identity.clone();
+                self.room = apply_event(
+                    &self.room,
+                    &RoomEvent::ParticipantNameChanged { identity, name },
+                );
+            }
+            SessionInput::ConnectionQualityChanged(quality) => {
+                self.room = apply_event(&self.room, &RoomEvent::ConnectionQualityChanged { quality });
             }
         }
         self.snapshot()
@@ -954,11 +1104,15 @@ mod tests {
         format!("http://{addr}")
     }
 
+    fn opts(token_base: impl Into<String>, channel_id: impl Into<String>) -> SessionOptions {
+        SessionOptions::new(token_base, channel_id, "test-token")
+    }
+
     // ---------- 失败路径 ----------
 
     #[test]
     fn token_failure_reports_reason_and_exits() {
-        let mut handle = SessionHandle::spawn("http://127.0.0.1:1", "测试房间", "小明");
+        let mut handle = SessionHandle::spawn(opts("http://127.0.0.1:1", "测试房间"));
         let reason = wait_ended(&handle, Duration::from_secs(15));
         match reason {
             EndReason::TokenFailed(message) => {
@@ -976,7 +1130,7 @@ mod tests {
     #[test]
     fn connect_failure_reports_reason_and_exits() {
         let token_base = spawn_fake_token_server(r#"{"url":"ws://127.0.0.1:1","token":"fake"}"#);
-        let mut handle = SessionHandle::spawn(&token_base, "测试房间", "小明");
+        let mut handle = SessionHandle::spawn(opts(&token_base, "测试房间"));
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut unexpected_room_event = None;
         let reason = loop {
@@ -1009,7 +1163,7 @@ mod tests {
     #[test]
     fn leave_during_token_fetch_exits_promptly() {
         let token_base = spawn_slow_token_server(Duration::from_secs(5));
-        let mut handle = SessionHandle::spawn(&token_base, "测试房间", "小明");
+        let mut handle = SessionHandle::spawn(opts(&token_base, "测试房间"));
         // 给会话线程一点时间进入等待令牌状态。
         thread::sleep(Duration::from_millis(100));
         assert!(handle.leave(), "会话应仍在运行并可接收 Leave");
@@ -1023,8 +1177,77 @@ mod tests {
     }
 
     #[test]
+    fn connection_quality_maps_all_livekit_levels() {
+        assert_eq!(map_connection_quality(LkConnectionQuality::Excellent), ConnectionQuality::Excellent);
+        assert_eq!(map_connection_quality(LkConnectionQuality::Good), ConnectionQuality::Good);
+        assert_eq!(map_connection_quality(LkConnectionQuality::Poor), ConnectionQuality::Poor);
+        assert_eq!(map_connection_quality(LkConnectionQuality::Lost), ConnectionQuality::Lost);
+    }
+
+    #[test]
+    fn session_state_updates_quality_and_local_name() {
+        let mut state = SessionState::new(
+            "c1",
+            "u1".into(),
+            "小明".into(),
+            vec![],
+            false,
+            DEFAULT_METER_DB,
+            ConnectionQuality::Unknown,
+        );
+        let snap = state.apply(SessionInput::ConnectionQualityChanged(ConnectionQuality::Good));
+        assert_eq!(snap.connection_quality, ConnectionQuality::Good);
+        let snap = state.apply(SessionInput::LocalNameChanged { name: "新名".into() });
+        assert_eq!(snap.members[0].name, "新名");
+        assert!(snap.members[0].is_local);
+    }
+
+    #[test]
+    fn commands_before_connect_do_not_hang_and_leave_still_works() {
+        let token_base = spawn_slow_token_server(Duration::from_secs(5));
+        let mut options = opts(&token_base, "c1");
+        options.master_volume = 80;
+        options.member_volumes.insert("u2".into(), 40);
+        let mut handle = SessionHandle::spawn(options);
+        thread::sleep(Duration::from_millis(100));
+        assert!(handle.set_master_volume(50));
+        assert!(handle.set_member_volume("u2", 120));
+        assert!(handle.set_local_name("新名"));
+        assert!(handle.leave());
+        let reason = wait_ended(&handle, Duration::from_secs(2));
+        assert_eq!(reason, EndReason::Left);
+        assert!(handle.wait_joined(Duration::from_secs(2)));
+        handle.join().expect("会话线程应正常返回");
+    }
+
+    #[test]
+    fn unauthorized_token_ends_with_unauthorized_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定 401 服务");
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            if let Some(Ok(mut stream)) = listener.incoming().next() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"error":"未认证"}"#;
+                let response = format!(
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let mut handle = SessionHandle::spawn(opts(format!("http://{addr}"), "c1"));
+        let reason = wait_ended(&handle, Duration::from_secs(10));
+        assert_eq!(reason, EndReason::Unauthorized);
+        assert!(handle.wait_joined(Duration::from_secs(5)));
+        handle.join().expect("会话线程应正常返回");
+    }
+
+    #[test]
     fn handle_atomics_have_defaults_and_can_be_updated() {
-        let mut handle = SessionHandle::spawn("http://127.0.0.1:1", "测试房间", "小明");
+        let mut handle = SessionHandle::spawn(opts("http://127.0.0.1:1", "测试房间"));
         assert!(!handle.is_muted());
         assert_eq!(handle.threshold_db(), -40, "门限默认 -40 dBFS");
         assert_eq!(handle.meter_db().to_bits(), (-120.0f32).to_bits());
@@ -1054,6 +1277,7 @@ mod tests {
             Vec::new(),
             false,
             DEFAULT_METER_DB,
+            ConnectionQuality::Unknown,
         );
         let snap = state.apply(SessionInput::ParticipantConnected {
             identity: "remote-1".into(),
@@ -1133,6 +1357,7 @@ mod tests {
             }],
             false,
             DEFAULT_METER_DB,
+            ConnectionQuality::Unknown,
         );
         let snap = state.snapshot();
         assert_eq!(snap.members.len(), 2);
@@ -1224,12 +1449,16 @@ mod tests {
 
     struct ChildGuard {
         child: Child,
+        cleanup: Option<PathBuf>,
     }
 
     impl Drop for ChildGuard {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+            if let Some(dir) = self.cleanup.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 
@@ -1274,6 +1503,22 @@ mod tests {
         args: &[&str],
         remove_server_env: bool,
     ) -> std::io::Result<ChildGuard> {
+        spawn_process_inner(exe, args, remove_server_env, None)
+    }
+
+    fn spawn_server_process(
+        exe: &Path,
+        data_dir: PathBuf,
+    ) -> std::io::Result<ChildGuard> {
+        spawn_process_inner(exe, &[], true, Some(data_dir))
+    }
+
+    fn spawn_process_inner(
+        exe: &Path,
+        args: &[&str],
+        remove_server_env: bool,
+        data_dir: Option<PathBuf>,
+    ) -> std::io::Result<ChildGuard> {
         let mut command = Command::new(exe);
         command
             .args(args)
@@ -1288,13 +1533,58 @@ mod tests {
                 .env_remove("LIVEKIT_API_SECRET")
                 .env_remove("BIND_ADDR");
         }
+        if let Some(dir) = &data_dir {
+            command.env("DATA_DIR", dir);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        command.spawn().map(|child| ChildGuard { child })
+        command.spawn().map(|child| ChildGuard {
+            child,
+            cleanup: data_dir,
+        })
+    }
+
+    struct TestChannel {
+        base: String,
+        domain_id: String,
+        channel_id: String,
+        invite_code: String,
+        owner_token: String,
+    }
+
+    impl TestChannel {
+        fn create(base: &str, owner_nickname: &str) -> TestChannel {
+            let api = crate::api::ApiClient::new(base);
+            let registered = api.register(owner_nickname).expect("注册所有者");
+            let owner = crate::api::ApiClient::with_token(base, registered.token.clone());
+            let domain = owner.create_domain("集成域").expect("创建域");
+            let channel = owner.create_channel(&domain.domain_id, "大厅").expect("创建频道");
+            TestChannel {
+                base: base.to_string(),
+                domain_id: domain.domain_id,
+                channel_id: channel.channel_id,
+                invite_code: domain.invite_code,
+                owner_token: registered.token,
+            }
+        }
+
+        fn join(&self, nickname: &str) -> String {
+            let api = crate::api::ApiClient::new(&self.base);
+            let registered = api.register(nickname).expect("注册成员");
+            let member = crate::api::ApiClient::with_token(&self.base, registered.token.clone());
+            member
+                .join_domain(&self.invite_code)
+                .expect("通过邀请码加入域");
+            registered.token
+        }
+
+        fn options(&self, token: &str) -> SessionOptions {
+            SessionOptions::new(self.base.clone(), self.channel_id.clone(), token)
+        }
     }
 
     #[test]
@@ -1304,55 +1594,15 @@ mod tests {
             return;
         }
         let _guard = integration_stack_guard();
-        let root = workspace_root();
-        let livekit_exe = root.join("tools").join("livekit-server.exe");
-        let server_exe = root.join("target").join("debug").join("nbspeak-server.exe");
-        if !livekit_exe.is_file() {
-            println!("跳过集成测试：未找到 {}", livekit_exe.display());
+        let Some((_livekit, _server)) = start_local_stack() else {
             return;
-        }
-        if !server_exe.is_file() {
-            println!("跳过集成测试：未找到 {}", server_exe.display());
-            return;
-        }
-        for port in [7880u16, 8787u16] {
-            if port_in_use(port) {
-                println!("跳过集成测试：端口 {port} 已被占用");
-                return;
-            }
-        }
-
-        let _livekit = match spawn_process(
-            &livekit_exe,
-            &["--dev", "--udp-port", "50000-60000"],
-            false,
-        ) {
-            Ok(guard) => guard,
-            Err(err) => {
-                println!("跳过集成测试：启动 livekit-server 失败：{err}");
-                return;
-            }
         };
-        if !wait_for_port(7880, Duration::from_secs(15)) {
-            println!("跳过集成测试：livekit-server 未在超时内监听 7880");
-            return;
-        }
-        let _server = match spawn_process(&server_exe, &[], true) {
-            Ok(guard) => guard,
-            Err(err) => {
-                println!("跳过集成测试：启动 nbspeak-server 失败：{err}");
-                return;
-            }
-        };
-        if !wait_for_port(8787, Duration::from_secs(10)) {
-            println!("跳过集成测试：nbspeak-server 未在超时内监听 8787");
-            return;
-        }
-
         let token_base = "http://127.0.0.1:8787";
-        let room = format!("集成测试-{}", std::process::id());
-        let mut alice = SessionHandle::spawn(token_base, &room, "小明");
-        let mut bob = SessionHandle::spawn(token_base, &room, "阿强");
+        let channel = TestChannel::create(token_base, "小明");
+        let bob_token = channel.join("阿强");
+        let room = channel.channel_id.clone();
+        let mut alice = SessionHandle::spawn(channel.options(&channel.owner_token));
+        let mut bob = SessionHandle::spawn(channel.options(&bob_token));
 
         // 双方快照都能看到对方
         let alice_snapshot = match wait_snapshot(&alice, Duration::from_secs(30), |snapshot| {
@@ -1474,7 +1724,15 @@ mod tests {
             println!("跳过集成测试：livekit-server 未在超时内监听 7880");
             return None;
         }
-        let server = match spawn_process(&server_exe, &[], true) {
+        let data_dir = std::env::temp_dir().join(format!(
+            "nbspeak-integration-data-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let server = match spawn_server_process(&server_exe, data_dir) {
             Ok(guard) => guard,
             Err(err) => {
                 println!("跳过集成测试：启动 nbspeak-server 失败：{err}");
@@ -1499,19 +1757,20 @@ mod tests {
             return;
         };
         let token_base = "http://127.0.0.1:8787";
-        let room = format!("改名测试-{}", std::process::id());
-        let mut observer = SessionHandle::spawn(token_base, &room, "观察者");
+        let channel = TestChannel::create(token_base, "观察者");
+        let mut observer = SessionHandle::spawn(channel.options(&channel.owner_token));
         wait_snapshot(&observer, Duration::from_secs(30), |snapshot| {
             snapshot.members.iter().any(|m| m.is_local && m.name == "观察者")
         })
         .expect("观察者应进入房间");
 
+        let xiaogang_token = channel.join("小刚");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("创建 tokio runtime");
         let room_handle = rt.block_on(async {
-            let info = token_client::fetch_token(token_base, &room, "小刚")
+            let info = token_client::fetch_token(token_base, &channel.channel_id, &xiaogang_token)
                 .await
                 .expect("获取令牌");
             let (room_handle, _events) =
@@ -1525,6 +1784,13 @@ mod tests {
             snapshot.members.iter().any(|m| !m.is_local && m.name == "小刚")
         })
         .expect("观察者应看到小刚");
+
+        // 本机会话的 SetLocalName 同步到快照与其他成员
+        assert!(observer.set_local_name("观察者2"));
+        wait_snapshot(&observer, Duration::from_secs(10), |snapshot| {
+            snapshot.members.iter().any(|m| m.is_local && m.name == "观察者2")
+        })
+        .expect("本机改名应同步到本机快照");
 
         rt.block_on(async {
             room_handle
@@ -1559,8 +1825,8 @@ mod tests {
             return;
         };
         let token_base = "http://127.0.0.1:8787";
-        let room = format!("重连测试-{}", std::process::id());
-        let mut handle = SessionHandle::spawn(token_base, &room, "重连者");
+        let channel = TestChannel::create(token_base, "重连者");
+        let mut handle = SessionHandle::spawn(channel.options(&channel.owner_token));
         wait_snapshot(&handle, Duration::from_secs(30), |snapshot| {
             snapshot.members.iter().any(|m| m.is_local)
         })
@@ -1621,14 +1887,15 @@ mod tests {
             return;
         };
         let token_base = "http://127.0.0.1:8787";
-        let room = format!("麦克风测试-{}", std::process::id());
+        let channel = TestChannel::create(token_base, "听众");
+        let publisher_token = channel.join("主播");
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("创建 tokio runtime");
         // 原始观察者先进入房间（自动订阅）
         let (observer_room, mut observer_events) = rt.block_on(async {
-            let info = token_client::fetch_token(token_base, &room, "听众")
+            let info = token_client::fetch_token(token_base, &channel.channel_id, &channel.owner_token)
                 .await
                 .expect("获取令牌");
             livekit::Room::connect(&info.url, &info.token, livekit::RoomOptions::default())
@@ -1636,7 +1903,7 @@ mod tests {
                 .expect("观察者连接")
         });
 
-        let mut session_a = SessionHandle::spawn(token_base, &room, "主播");
+        let mut session_a = SessionHandle::spawn(channel.options(&publisher_token));
         wait_snapshot(&session_a, Duration::from_secs(30), |snapshot| {
             snapshot.members.iter().any(|m| m.is_local && m.name == "主播")
         })
@@ -1719,7 +1986,8 @@ mod tests {
             return;
         };
         let token_base = "http://127.0.0.1:8787";
-        let room = format!("播放测试-{}", std::process::id());
+        let channel = TestChannel::create(token_base, "合成音频");
+        let listener_token = channel.join("听众");
         // 多线程 runtime：发布者房间的后台任务在 block_on 返回后继续运行（贴近真实客户端）
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1730,7 +1998,7 @@ mod tests {
         // 原始发布者：NativeAudioSource 持续推合成音频帧
         // （必须持有事件接收端，否则事件通道关闭会让房间停止工作）
         let (publisher_room, source, _publisher_events) = rt.block_on(async {
-            let info = token_client::fetch_token(token_base, &room, "合成音频")
+            let info = token_client::fetch_token(token_base, &channel.channel_id, &channel.owner_token)
                 .await
                 .expect("获取令牌");
             let (room_handle, events) =
@@ -1794,7 +2062,7 @@ mod tests {
         });
 
         // 会话 B 加入并自动订阅合成音频
-        let mut session_b = SessionHandle::spawn(token_base, &room, "听众");
+        let mut session_b = SessionHandle::spawn(channel.options(&listener_token));
         wait_snapshot(&session_b, Duration::from_secs(30), |snapshot| {
             snapshot.members.iter().any(|m| m.is_local && m.name == "听众")
         })
@@ -1837,5 +2105,84 @@ mod tests {
         let _ = wait_ended(&session_b, Duration::from_secs(10));
         assert!(session_b.wait_joined(Duration::from_secs(10)));
         session_b.join().ok();
+    }
+
+    #[test]
+    fn integration_domain_management_rename_rotate_delete_and_leave() {
+        if std::env::var_os("NBSPEAK_SKIP_HEAVY_TESTS").is_some() {
+            println!("跳过域管理集成测试（NBSPEAK_SKIP_HEAVY_TESTS）");
+            return;
+        }
+        let _guard = integration_stack_guard();
+        let Some((_livekit, _server)) = start_local_stack() else {
+            return;
+        };
+        let base = "http://127.0.0.1:8787";
+        let channel = TestChannel::create(base, "域主");
+        let member_token = channel.join("成员");
+        let owner = crate::api::ApiClient::with_token(base, channel.owner_token.clone());
+        let member = crate::api::ApiClient::with_token(base, member_token.clone());
+
+        // 域主重命名域
+        let renamed = owner
+            .rename_domain(&channel.domain_id, "新域名")
+            .expect("重命名域");
+        assert_eq!(renamed.name, "新域名");
+        let detail = member.domain_detail(&channel.domain_id).expect("查看域详情");
+        assert_eq!(detail.name, "新域名");
+
+        // 轮换邀请码：旧码失效，新码可加入
+        let new_invite = owner.rotate_invite(&channel.domain_id).expect("轮换邀请码");
+        assert_ne!(new_invite, channel.invite_code);
+        let newbie = crate::api::ApiClient::new(base);
+        let newbie_reg = newbie.register("新成员").expect("注册新成员");
+        let newbie_api = crate::api::ApiClient::with_token(base, newbie_reg.token.clone());
+        assert!(newbie_api.join_domain(&channel.invite_code).is_err(), "旧邀请码必须失效");
+        assert!(newbie_api.join_domain(&new_invite).is_ok(), "新邀请码可以加入");
+
+        // 成员进入频道，域主删除频道后在线成员断开
+        let mut session = SessionHandle::spawn(channel.options(&member_token));
+        wait_snapshot(&session, Duration::from_secs(30), |snapshot| {
+            snapshot.members.iter().any(|m| m.is_local && m.name == "成员")
+        })
+        .expect("成员应进入频道");
+        // 域详情经 LiveKit RoomService 返回在线成员昵称
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let detail = owner.domain_detail(&channel.domain_id).expect("域详情");
+            let online = detail
+                .channels
+                .iter()
+                .any(|c| c.participants.iter().any(|p| p.name == "成员"));
+            if online {
+                break;
+            }
+            assert!(Instant::now() < deadline, "域详情应返回 LiveKit 在线成员");
+            thread::sleep(Duration::from_millis(200));
+        }
+        owner.delete_channel(&channel.channel_id).expect("删除频道");
+        let reason = wait_ended(&session, Duration::from_secs(20));
+        match reason {
+            EndReason::Disconnected(message) => assert!(!message.is_empty()),
+            other => panic!("频道删除后在线成员应以断开结束：{other:?}"),
+        }
+        assert!(session.wait_joined(Duration::from_secs(10)));
+        session.join().ok();
+        let detail = owner.domain_detail(&channel.domain_id).expect("域详情");
+        assert!(detail.channels.is_empty(), "频道列表移除已删除频道");
+
+        // 普通成员退出域后失去访问，其他成员不受影响
+        member.leave_domain(&channel.domain_id).expect("退出域");
+        assert!(member.list_domains().expect("域列表").is_empty());
+        assert!(member.domain_detail(&channel.domain_id).is_err());
+        assert_eq!(
+            owner.domain_detail(&channel.domain_id).expect("域主仍可访问").domain_id,
+            channel.domain_id
+        );
+
+        // 域主删除域后不可访问
+        owner.delete_domain(&channel.domain_id).expect("删除域");
+        assert!(owner.domain_detail(&channel.domain_id).is_err());
+        assert!(owner.list_domains().expect("域列表").is_empty());
     }
 }

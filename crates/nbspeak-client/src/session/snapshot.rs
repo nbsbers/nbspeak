@@ -31,6 +31,17 @@ pub struct Member {
     pub speaking: bool,
 }
 
+/// 本机连接质量（映射 LiveKit `ConnectionQuality`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionQuality {
+    #[default]
+    Unknown,
+    Excellent,
+    Good,
+    Poor,
+    Lost,
+}
+
 /// 本机电平表的默认/最低值（dBFS，表示静音或无输入）。
 pub const DEFAULT_METER_DB: f32 = -120.0;
 
@@ -40,6 +51,7 @@ pub const DEFAULT_METER_DB: f32 = -120.0;
 pub struct RoomSnapshot {
     pub room: String,
     pub connection: ConnectionState,
+    pub connection_quality: ConnectionQuality,
     pub members: Vec<Member>,
     /// 本机当前电平（dBFS，-120 表示静音/无输入）。
     pub meter_db: f32,
@@ -51,6 +63,7 @@ impl PartialEq for RoomSnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.room == other.room
             && self.connection == other.connection
+            && self.connection_quality == other.connection_quality
             && self.members == other.members
             && self.meter_db.to_bits() == other.meter_db.to_bits()
     }
@@ -63,6 +76,7 @@ impl Eq for RoomSnapshot {}
 pub struct RoomState {
     room: String,
     connection: ConnectionState,
+    connection_quality: ConnectionQuality,
     /// 本机成员：identity、显示名、本机麦克风静音状态。
     local: Option<LocalParticipant>,
     /// 远端成员：identity → (显示名, 麦克风静音状态)。
@@ -109,6 +123,8 @@ pub enum RoomEvent {
     TrackUnmuted { identity: String },
     /// 活跃说话人集合变化（完整替换）。
     ActiveSpeakersChanged { identities: BTreeSet<String> },
+    /// 本机连接质量变化。
+    ConnectionQualityChanged { quality: ConnectionQuality },
     /// 连接中断，开始重连。
     Reconnecting,
     /// 重连成功：携带最新远端成员名单（会话层重新读取房间状态）。
@@ -150,7 +166,11 @@ pub fn apply_event(state: &RoomState, event: &RoomEvent) -> RoomState {
             next.speakers.remove(identity);
         }
         RoomEvent::ParticipantNameChanged { identity, name } => {
-            if let Some(p) = next.remote.get_mut(identity) {
+            if next.local.as_ref().is_some_and(|p| p.identity == *identity) {
+                if let Some(p) = next.local.as_mut() {
+                    p.name = name.clone();
+                }
+            } else if let Some(p) = next.remote.get_mut(identity) {
                 p.name = name.clone();
             }
         }
@@ -174,6 +194,9 @@ pub fn apply_event(state: &RoomState, event: &RoomEvent) -> RoomState {
         }
         RoomEvent::ActiveSpeakersChanged { identities } => {
             next.speakers = identities.clone();
+        }
+        RoomEvent::ConnectionQualityChanged { quality } => {
+            next.connection_quality = *quality;
         }
         RoomEvent::Reconnecting => {
             next.connection = ConnectionState::Reconnecting;
@@ -203,6 +226,7 @@ pub fn empty_state(room: impl Into<String>) -> RoomState {
     RoomState {
         room: room.into(),
         connection: ConnectionState::Connected,
+        connection_quality: ConnectionQuality::Unknown,
         local: None,
         remote: BTreeMap::new(),
         speakers: BTreeSet::new(),
@@ -216,6 +240,7 @@ pub fn snapshot(state: &RoomState) -> RoomSnapshot {
     RoomSnapshot {
         room: state.room.clone(),
         connection: state.connection.clone(),
+        connection_quality: state.connection_quality,
         members,
         meter_db: state.meter_db,
     }
@@ -238,6 +263,16 @@ impl RoomState {
     /// 本机当前电平（dBFS）。
     pub fn meter_db(&self) -> f32 {
         self.meter_db
+    }
+
+    pub fn connection_quality(&self) -> ConnectionQuality {
+        self.connection_quality
+    }
+
+    /// 返回更新了本机连接质量的新状态。
+    pub fn with_connection_quality(mut self, quality: ConnectionQuality) -> Self {
+        self.connection_quality = quality;
+        self
     }
 
     /// 返回更新了本机电平的新状态（纯函数，不修改原状态）。
@@ -485,6 +520,53 @@ mod tests {
         assert_eq!(snap.members[1].name, "强哥");
         assert!(snap.members[1].muted, "重连刷新必须携带最新静音状态");
         assert_eq!(snap.members[2].name, "小美");
+    }
+
+    #[test]
+    fn local_speaking_uses_livekit_active_speakers_set() {
+        let s2 = apply_event(
+            &state(),
+            &RoomEvent::ActiveSpeakersChanged {
+                identities: BTreeSet::from(["local-1".to_string()]),
+            },
+        );
+        assert!(snapshot(&s2).members[0].speaking, "本机说话高亮来自 LiveKit 活跃说话人集合");
+        let s3 = apply_event(
+            &s2,
+            &RoomEvent::ActiveSpeakersChanged {
+                identities: BTreeSet::new(),
+            },
+        );
+        assert!(!snapshot(&s3).members[0].speaking);
+    }
+
+    #[test]
+    fn connection_quality_roundtrips_and_defaults_unknown() {
+        let s = state();
+        assert_eq!(snapshot(&s).connection_quality, ConnectionQuality::Unknown);
+        for q in [
+            ConnectionQuality::Excellent,
+            ConnectionQuality::Good,
+            ConnectionQuality::Poor,
+            ConnectionQuality::Lost,
+            ConnectionQuality::Unknown,
+        ] {
+            let s2 = apply_event(&s, &RoomEvent::ConnectionQualityChanged { quality: q });
+            assert_eq!(snapshot(&s2).connection_quality, q);
+            assert_eq!(s2.connection_quality(), q);
+        }
+    }
+
+    #[test]
+    fn local_rename_updates_local_member_name() {
+        let s2 = apply_event(
+            &state(),
+            &RoomEvent::ParticipantNameChanged {
+                identity: "local-1".into(),
+                name: "新名".into(),
+            },
+        );
+        assert_eq!(snapshot(&s2).members[0].name, "新名");
     }
 
     #[test]

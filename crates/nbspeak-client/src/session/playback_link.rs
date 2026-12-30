@@ -1,6 +1,6 @@
 //! 远端音频播放链路：按轨道 SID 订阅 NativeAudioStream，写入有界混音器，单输出设备播放。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::mpsc as std_mpsc;
@@ -55,6 +55,8 @@ pub struct PlaybackLink {
     mixer: Arc<Mutex<Mixer<String>>>,
     player: Option<OutputPlayer<String>>,
     tasks: HashMap<String, TrackTask>,
+    /// identity(user_id) → 线性增益（0.0..=2.0）。
+    member_gains: BTreeMap<String, f32>,
 }
 
 impl PlaybackLink {
@@ -67,7 +69,34 @@ impl PlaybackLink {
             mixer,
             player,
             tasks: HashMap::new(),
+            member_gains: BTreeMap::new(),
         }
+    }
+
+    /// 按成员设置音量百分比（0..=200），更新该成员现有全部音轨并保留给新音轨/重连。
+    pub fn set_member_volume(&mut self, identity: &str, volume: u8) {
+        let gain = (volume.min(200) as f32) / 100.0;
+        self.member_gains.insert(identity.to_string(), gain);
+        let sids: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.identity == identity)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        let mut mixer = lock_mixer(&self.mixer);
+        for sid in sids {
+            mixer.set_source_gain(&sid, gain);
+        }
+    }
+
+    /// 整体输出音量百分比（0..=100）。
+    pub fn set_master_volume(&mut self, volume: u8) {
+        let gain = (volume.min(100) as f32) / 100.0;
+        lock_mixer(&self.mixer).set_master_gain(gain);
+    }
+
+    pub fn member_gain(&self, identity: &str) -> f32 {
+        self.member_gains.get(identity).copied().unwrap_or(1.0)
     }
 
     pub fn mixer(&self) -> &Arc<Mutex<Mixer<String>>> {
@@ -111,8 +140,14 @@ impl PlaybackLink {
         if self.tasks.contains_key(&sid) {
             return false;
         }
-        if !lock_mixer(&self.mixer).add_source(sid.clone()) {
-            return false;
+        let identity = identity.into();
+        let gain = self.member_gain(&identity);
+        {
+            let mut mixer = lock_mixer(&self.mixer);
+            if !mixer.add_source(sid.clone()) {
+                return false;
+            }
+            mixer.set_source_gain(&sid, gain);
         }
         let mixer = Arc::clone(&self.mixer);
         let key = sid.clone();
@@ -129,7 +164,7 @@ impl PlaybackLink {
         self.tasks.insert(
             sid,
             TrackTask {
-                identity: identity.into(),
+                identity,
                 handle: handle.abort_handle(),
             },
         );
@@ -229,7 +264,7 @@ impl PlaybackLink {
         warned
     }
 
-    /// 离开/断开：中止读取任务 → 暂停并 Drop 输出流 → 清空混音器。
+    /// 离开/断开：中止读取任务 → 暂停并 Drop 输出流 → 清空混音器与会话内增益。
     pub fn shutdown(&mut self) {
         for (_, task) in self.tasks.drain() {
             task.handle.abort();
@@ -238,6 +273,7 @@ impl PlaybackLink {
             player.shutdown();
         }
         lock_mixer(&self.mixer).clear();
+        self.member_gains.clear();
     }
 }
 
@@ -422,5 +458,38 @@ mod tests {
             .map(|v| v / 32768.0)
             .collect();
         assert_eq!(out, expected);
+    }
+
+    #[tokio::test]
+    async fn member_volume_applies_to_all_tracks_of_identity_and_inherits_on_new_tracks() {
+        let mut link = new_link();
+        link.set_member_volume("u1", 50);
+        link.set_member_volume("u2", 200);
+        assert!((link.member_gain("u1") - 0.5).abs() < 1e-6);
+        assert!((link.member_gain("u2") - 2.0).abs() < 1e-6);
+
+        link.subscribe_reader("TS1", "u1", OneShotSource(Some(vec![10000; 10])));
+        link.subscribe_reader("TS2", "u1", OneShotSource(Some(vec![10000; 10])));
+        link.subscribe_reader("TS3", "u2", OneShotSource(Some(vec![10000; 10])));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        {
+            let mixer = lock_mixer(link.mixer());
+            assert_eq!(mixer.source_gain(&"TS1".to_string()), Some(0.5));
+            assert_eq!(mixer.source_gain(&"TS2".to_string()), Some(0.5));
+            assert_eq!(mixer.source_gain(&"TS3".to_string()), Some(2.0));
+        }
+        // 更新已存在成员的增益：所有轨道同步，其他成员不变
+        link.set_member_volume("u1", 0);
+        {
+            let mixer = lock_mixer(link.mixer());
+            assert_eq!(mixer.source_gain(&"TS1".to_string()), Some(0.0));
+            assert_eq!(mixer.source_gain(&"TS2".to_string()), Some(0.0));
+            assert_eq!(mixer.source_gain(&"TS3".to_string()), Some(2.0));
+        }
+        // 新音轨（含重连/新发布）继承之前保存的增益
+        link.subscribe_reader("TS4", "u1", OneShotSource(Some(vec![100; 4])));
+        assert_eq!(lock_mixer(link.mixer()).source_gain(&"TS4".to_string()), Some(0.0));
+        link.shutdown();
+        assert_eq!(link.member_gain("u1"), 1.0, "清空清理会话内增益");
     }
 }

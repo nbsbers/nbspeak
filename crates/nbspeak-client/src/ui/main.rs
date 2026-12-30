@@ -1,0 +1,1470 @@
+//! 双栏主页面：左栏域导航、右栏频道/成员/提示区、底部控制栏、三点菜单与弹层。
+
+use rune::{Cx, El, ScrollSpec, col, el, row, text};
+use rune_kit::{
+    Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit, KitCx, Menu, MenuItem,
+    Slider, TextInput,
+};
+
+use crate::api::ChannelDetail;
+use crate::session::snapshot::Member;
+use crate::ui::icons::{
+    DOTS, EXIT, PLUS, SETTINGS, SPEAKER, display_level, mic_level_icon, signal_bars,
+};
+use crate::ui::state::{
+    ConfirmAction, ModalState, UiState, domain_avatar_char,
+};
+
+pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
+    let k = cx.kit();
+    let c = &k.c;
+    let mut layer: Vec<El> = Vec::new();
+
+    let rail = build_rail(s, &k, &mut layer);
+    let right = build_right(s, &k, &mut layer);
+    let page = row()
+        .key("main-page")
+        .w_full()
+        .h_full()
+        .fill(c.bg_base)
+        .child(rail)
+        .child(right);
+
+    build_modal(s, &k, &mut layer);
+
+    rune_kit::root(page, layer)
+}
+
+fn build_rail(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let mut rail = col()
+        .key("main-rail")
+        .w(64.0)
+        .h_full()
+        .fill(c.layer_01)
+        .py(8.0)
+        .gap(6.0)
+        .items_center();
+
+    let mut domains_col = col()
+        .key("domain-rail-list")
+        .w_full()
+        .gap(6.0)
+        .items_center();
+    for domain in &s.domains {
+        let selected = s.selected_domain_id.as_deref() == Some(domain.domain_id.as_str());
+        let avatar_text = domain_avatar_char(&domain.name);
+        let id_avatar = domain.domain_id.clone();
+        let id_menu = domain.domain_id.clone();
+        let avatar = el()
+            .key(format!("domain-avatar-{}", domain.domain_id))
+            .size(38.0, 38.0)
+            .center()
+            .radius(12.0)
+            .fill(if selected { c.bg_accent } else { c.layer_03 })
+            .border(1.0, if selected { c.bg_accent } else { c.border_base })
+            .role("button")
+            .help(domain.name.clone())
+            .on_press(move |s: &mut UiState| s.select_domain(&id_avatar))
+            .child(
+                text(avatar_text)
+                    .font(k.ty.ui_medium)
+                    .color(if selected { c.text_contrast } else { c.text_base }),
+            );
+
+        let trigger = IconButton::new(&DOTS)
+            .variant(IconButtonVariant::GhostMuted)
+            .side(20.0)
+            .label("域菜单")
+            .build(k)
+            .key(format!("domain-menu-btn-{}", domain.domain_id));
+        let mut menu = Menu::new(format!("domain-menu-{}", domain.domain_id))
+            .trigger(trigger)
+            .open(s.is_domain_menu_open(&domain.domain_id))
+            .on_close(|s: &mut UiState| s.close_menu())
+            .on_toggle(move |s: &mut UiState| {
+                if s.is_domain_menu_open(&id_menu) {
+                    s.close_menu();
+                } else {
+                    s.open_domain_menu(&id_menu);
+                }
+            });
+        if domain.is_owner {
+            let id = domain.domain_id.clone();
+            menu = menu.item(
+                MenuItem::new("新建频道")
+                    .key(format!("domain-menu-create-channel-{}", id))
+                    .on_select(move |s: &mut UiState| s.open_create_channel(&id)),
+            );
+            let id = domain.domain_id.clone();
+            menu = menu.item(
+                MenuItem::new("重命名域")
+                    .key(format!("domain-menu-rename-{}", id))
+                    .on_select(move |s: &mut UiState| s.open_rename_domain(&id)),
+            );
+            menu = menu.item(
+                MenuItem::new("复制邀请码")
+                    .key(format!("domain-menu-copy-invite-{}", domain.domain_id))
+                    .on_select(|s: &mut UiState| s.copy_invite_code()),
+            );
+            let id = domain.domain_id.clone();
+            menu = menu.item(
+                MenuItem::new("重置邀请码")
+                    .key(format!("domain-menu-rotate-invite-{}", id))
+                    .on_select(move |s: &mut UiState| s.request_rotate_invite(&id)),
+            );
+            let id = domain.domain_id.clone();
+            menu = menu.item(
+                MenuItem::new("删除域")
+                    .key(format!("domain-menu-delete-{}", id))
+                    .danger(true)
+                    .on_select(move |s: &mut UiState| s.request_delete_domain(&id)),
+            );
+        } else {
+            let id = domain.domain_id.clone();
+            menu = menu.item(
+                MenuItem::new("复制域名")
+                    .key(format!("domain-menu-copy-name-{}", domain.domain_id))
+                    .on_select(move |s: &mut UiState| s.copy_domain_name(&id)),
+            );
+            let id = domain.domain_id.clone();
+            menu = menu.item(
+                MenuItem::new("退出域")
+                    .key(format!("domain-menu-leave-{}", id))
+                    .danger(true)
+                    .on_select(move |s: &mut UiState| s.request_leave_domain(&id)),
+            );
+        }
+        let trigger_el = menu.build(k, layer);
+        domains_col = domains_col.child(
+            col()
+                .key(format!("domain-item-{}", domain.domain_id))
+                .items_center()
+                .gap(2.0)
+                .child(avatar)
+                .child(trigger_el),
+        );
+    }
+    rail = rail.child(
+        col()
+            .key("domain-rail-scroll")
+            .w_full()
+            .grow(1.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(domains_col),
+    );
+
+    let add = IconButton::new(&PLUS)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("创建或加入域")
+        .on_press(|s: &mut UiState| s.open_add_domain())
+        .build(k)
+        .key("add-domain-btn");
+    let settings = IconButton::new(&SETTINGS)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("设置")
+        .on_press(|s: &mut UiState| s.open_settings())
+        .build(k)
+        .key("open-settings");
+    rail.child(add).child(settings)
+}
+
+fn build_right(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let mut content = col()
+        .key("main-content")
+        .w_full()
+        .grow(1.0)
+        .gap(8.0)
+        .px(14.0)
+        .py(10.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+
+    // 域标题与域主入口
+    let is_owner = s.detail.as_ref().map(|d| d.is_owner).unwrap_or(false);
+    let domain_name = s
+        .detail
+        .as_ref()
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "—".to_string());
+    let mut header = row()
+        .key("domain-header")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(domain_name)
+                .key("domain-title")
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .grow(1.0)
+                .truncate(),
+        );
+    if is_owner {
+        if let Some(code) = s.detail.as_ref().and_then(|d| d.invite_code.clone()) {
+            header = header.child(
+                row()
+                    .key("invite-code-row")
+                    .center_y()
+                    .gap(4.0)
+                    .child(text("邀请码").font(k.ty.small).color(c.text_muted))
+                    .child(
+                        text(code)
+                            .key("invite-code")
+                            .font(k.ty.small_medium)
+                            .color(c.text_base),
+                    ),
+            );
+        }
+        let domain_id = s.selected_domain_id.clone().unwrap_or_default();
+        let create = Button::new("新建频道")
+            .variant(ButtonVariant::Neutral)
+            .disabled(domain_id.is_empty())
+            .on_press(move |s: &mut UiState| s.open_create_channel(&domain_id))
+            .build(k)
+            .key("create-channel-btn");
+        header = header.child(create);
+    }
+    content = content.child(header);
+
+    // 快捷操作区：创建域 / 加入域
+    let quick = row()
+        .key("main-actions")
+        .w_full()
+        .gap(8.0)
+        .child(
+            Button::new("创建 / 加入域")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut UiState| s.open_add_domain())
+                .build(k)
+                .key("add-domain-inline"),
+        );
+    content = content.child(quick);
+
+    // 频道列表
+    let mut channels_col = col().key("channel-list").w_full().gap(8.0);
+    if let Some(detail) = &s.detail {
+        if detail.channels.is_empty() {
+            channels_col = channels_col.child(
+                text("—")
+                    .key("channels-empty")
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            );
+        }
+        for channel in &detail.channels {
+            channels_col = channels_col.child(channel_card(s, detail.is_owner, channel, k, layer));
+        }
+    } else if s.detail_loading {
+        channels_col = channels_col.child(
+            text("加载中…")
+                .key("channels-loading")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    } else {
+        channels_col = channels_col.child(
+            text("—")
+                .key("channels-empty")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+    content = content.child(channels_col);
+
+    // 提示区：错误、结束原因、警告、已复制
+    let mut notices = col().key("main-notices").w_full().gap(4.0);
+    if let Some(error) = &s.main_error {
+        notices = notices.child(
+            text(error.clone())
+                .key("main-error")
+                .font(k.ty.small_medium)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    }
+    if let Some(reason) = &s.ended_reason {
+        notices = notices.child(
+            text(reason.clone())
+                .key("ended-reason")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    let warnings = s.active_warnings();
+    if !warnings.is_empty() {
+        notices = notices.child(
+            col()
+                .key("main-warnings")
+                .w_full()
+                .gap(2.0)
+                .children(warnings.iter().enumerate().map(|(i, warning)| {
+                    row()
+                        .key(format!("main-warning-{i}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(k.radius.sm)
+                        .fill(c.warning.bg)
+                        .border(1.0, c.warning.border)
+                        .child(
+                            text(warning.clone())
+                                .font(k.ty.small_medium)
+                                .color(c.warning.fg),
+                        )
+                })),
+        );
+    }
+    if s.show_copied() {
+        notices = notices.child(
+            text("已复制")
+                .key("copied-feedback")
+                .font(k.ty.small_medium)
+                .color(c.success.fg),
+        );
+    }
+    content = content.child(notices);
+
+    // 底部高控制栏
+    let footer = build_footer(s, k);
+    col()
+        .key("main-right")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .child(content)
+        .child(footer)
+}
+
+fn channel_card(
+    s: &UiState,
+    owner: bool,
+    channel: &ChannelDetail,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let c = &k.c;
+    let channel_id = channel.channel_id.clone();
+    let joined = s.joined_channel_id.as_deref() == Some(channel_id.as_str());
+    let joining = s.joining_channel_id.as_deref() == Some(channel_id.as_str());
+    let realtime_members: Vec<Member> = if joined {
+        s.members().to_vec()
+    } else {
+        channel
+            .participants
+            .iter()
+            .map(|p| Member {
+                identity: p.user_id.clone(),
+                name: p.name.clone(),
+                is_local: false,
+                muted: false,
+                speaking: false,
+            })
+            .collect()
+    };
+
+    let id_open = channel_id.clone();
+    let open_area = row()
+        .key(format!("channel-open-{}", channel_id))
+        .grow(1.0)
+        .center_y()
+        .gap(6.0)
+        .on_double_press(move |s: &mut UiState| s.join_channel(&id_open))
+        .child(
+            text(channel.name.clone())
+                .key(format!("channel-name-{}", channel_id))
+                .font(if joined { k.ty.ui_medium } else { k.ty.small_medium })
+                .color(c.text_base)
+                .truncate(),
+        );
+    let open_area = if joining {
+        open_area.child(
+            text("加入中…")
+                .key(format!("channel-joining-{}", channel_id))
+                .font(k.ty.small)
+                .color(c.text_muted),
+        )
+    } else {
+        open_area
+    };
+
+    let trigger = IconButton::new(&DOTS)
+        .variant(IconButtonVariant::GhostMuted)
+        .side(20.0)
+        .label("频道菜单")
+        .build(k)
+        .key(format!("channel-menu-btn-{}", channel_id));
+    let id_toggle = channel_id.clone();
+    let mut menu = Menu::new(format!("channel-menu-{}", channel_id))
+        .trigger(trigger)
+        .open(s.is_channel_menu_open(&channel_id))
+        .on_close(|s: &mut UiState| s.close_menu())
+        .on_toggle(move |s: &mut UiState| {
+            if s.is_channel_menu_open(&id_toggle) {
+                s.close_menu();
+            } else {
+                s.open_channel_menu(&id_toggle);
+            }
+        });
+
+    if joined {
+        let id = channel_id.clone();
+        menu = menu.item(
+            MenuItem::new("离开频道")
+                .key(format!("channel-menu-leave-{}", id))
+                .on_select(move |s: &mut UiState| {
+                    s.close_menu();
+                    s.leave_voice();
+                }),
+        );
+    } else {
+        let id = channel_id.clone();
+        menu = menu.item(
+            MenuItem::new("加入频道")
+                .key(format!("channel-menu-join-{}", id))
+                .on_select(move |s: &mut UiState| {
+                    s.close_menu();
+                    s.join_channel(&id);
+                }),
+        );
+    }
+    let id = channel_id.clone();
+    menu = menu.item(
+        MenuItem::new("复制频道名称")
+            .key(format!("channel-menu-copy-{}", channel_id))
+            .on_select(move |s: &mut UiState| s.copy_channel_name(&id)),
+    );
+    if owner {
+        let id = channel_id.clone();
+        menu = menu.item(
+            MenuItem::new("重命名频道")
+                .key(format!("channel-menu-rename-{}", id))
+                .on_select(move |s: &mut UiState| s.open_rename_channel(&id)),
+        );
+        let id = channel_id.clone();
+        menu = menu.item(
+            MenuItem::new("删除频道")
+                .key(format!("channel-menu-delete-{}", id))
+                .danger(true)
+                .on_select(move |s: &mut UiState| s.request_delete_channel(&id)),
+        );
+    }
+    let trigger_el = menu.build(k, layer);
+
+    let header = row()
+        .key(format!("channel-header-{}", channel_id))
+        .w_full()
+        .center_y()
+        .gap(4.0)
+        .child(open_area)
+        .child(trigger_el);
+
+    let mut members_col = col()
+        .key(format!("channel-members-{}", channel_id))
+        .w_full()
+        .gap(4.0);
+    if realtime_members.is_empty() {
+        members_col = members_col.child(
+            text("—")
+                .key(format!("channel-empty-{}", channel_id))
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    } else {
+        for member in &realtime_members {
+            members_col = members_col.child(if joined {
+                joined_member_row(member, s, k)
+            } else {
+                row()
+                    .key(format!("channel-{}-member-{}", channel_id, member.identity))
+                    .w_full()
+                    .px(4.0)
+                    .py(2.0)
+                    .child(
+                        text(member.name.clone())
+                            .key(format!(
+                                "channel-{}-member-name-{}",
+                                channel_id, member.identity
+                            ))
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                    )
+            });
+        }
+    }
+
+    col()
+        .key(format!("channel-{}", channel_id))
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .border(1.0, if joined { c.bg_accent } else { c.border_base })
+        .fill(if joined { c.layer_03 } else { c.layer_02 })
+        .child(header)
+        .child(members_col)
+}
+
+fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
+    let c = &k.c;
+    let speaking = m.speaking;
+    let mut content = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(m.name.clone())
+                .key(format!("member-name-{}", m.identity))
+                .font(k.ty.small_medium)
+                .color(c.text_base)
+                .grow(1.0)
+                .truncate(),
+        );
+    if m.is_local {
+        content = content.child(
+            text("我")
+                .key(format!("member-me-{}", m.identity))
+                .font(k.ty.small_medium)
+                .color(c.text_contrast)
+                .px(4.0)
+                .radius(k.radius.sm)
+                .fill(c.bg_accent),
+        );
+    }
+    if speaking {
+        content = content.child(
+            text("…")
+                .key(format!("member-speaking-{}", m.identity))
+                .font(k.ty.small_medium)
+                .color(c.success.fg),
+        );
+    }
+    if m.muted {
+        content = content.child(
+            text("静音")
+                .key(format!("member-muted-{}", m.identity))
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
+    if !m.is_local {
+        let id = m.identity.clone();
+        let volume_btn = IconButton::new(&SPEAKER)
+            .variant(IconButtonVariant::GhostMuted)
+            .side(22.0)
+            .label("成员音量")
+            .on_press(move |s: &mut UiState| s.toggle_volume_panel(&id))
+            .build(k)
+            .key(format!("member-volume-btn-{}", m.identity));
+        content = content.child(volume_btn);
+    }
+
+    let mut container = col()
+        .key(format!("member-{}", m.identity))
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .gap(4.0)
+        .radius(k.radius.sm)
+        .border(1.0, if speaking { c.success.fg } else { c.border_base })
+        .fill(if speaking { c.success.bg } else { c.layer_02 })
+        .help(if speaking { "正在说话" } else { "成员" })
+        .child(content);
+
+    if !m.is_local && s.volume_panel_member.as_deref() == Some(m.identity.as_str()) {
+        let volume = s.member_volume(&m.identity);
+        let id = m.identity.clone();
+        let slider = Slider::new(format!("member-volume-slider-{}", m.identity), volume as f32)
+            .range(0.0..=200.0)
+            .step(10.0)
+            .label("成员音量")
+            .hide_label()
+            .fill()
+            .value_text(format!("{volume}%"))
+            .on_change(move |s: &mut UiState, value, _| {
+                s.set_member_volume(&id, value.round() as u8);
+            })
+            .build(k);
+        container = container.child(
+            row()
+                .key(format!("member-volume-panel-{}", m.identity))
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(slider)
+                .child(
+                    text(format!("{volume}%"))
+                        .key(format!("member-volume-value-{}", m.identity))
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        );
+    }
+    container
+}
+
+fn build_footer(s: &UiState, k: &Kit) -> El {
+    let c = &k.c;
+    let joined = s.is_joined();
+    let reconnecting = s.is_reconnecting();
+    let quality = s.connection_quality();
+
+    let signal = signal_bars(quality, reconnecting, joined, k, "connection-quality");
+
+    let nickname = text(if s.nickname.is_empty() { "—" } else { &s.nickname })
+        .key("footer-nickname")
+        .font(k.ty.ui_medium)
+        .color(c.text_base)
+        .grow(1.0)
+        .truncate();
+    let top = row()
+        .key("footer-top")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(nickname)
+        .child(signal);
+
+    let master_slider = Slider::new("master-volume-slider", s.master_volume as f32)
+        .range(0.0..=100.0)
+        .step(5.0)
+        .label("整体音量")
+        .hide_label()
+        .fill()
+        .value_text(format!("{}%", s.master_volume))
+        .on_change(|s: &mut UiState, value, _| s.set_master_volume(value.round() as u8))
+        .build(k);
+    let volume_row = row()
+        .key("footer-volume")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(rune::icon(&crate::ui::icons::SPEAKER, 16.0).color(c.icon_muted))
+        .child(master_slider)
+        .child(
+            text(format!("{}%", s.master_volume))
+                .key("master-volume-value")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+
+    let level = display_level(s);
+    let mic_icon = mic_level_icon(level, s.local_muted, joined, k, "footer-mic-icon");
+    let mic_button = el()
+        .key("footer-mute")
+        .px(6.0)
+        .py(4.0)
+        .radius(k.radius.md)
+        .border(1.0, if s.local_muted { c.danger.border } else { c.border_base })
+        .fill(if s.local_muted { c.danger.bg } else { c.layer_02 })
+        .role("button")
+        .disabled(!joined)
+        .help(if s.local_muted { "取消静音" } else { "静音" })
+        .on_press(|s: &mut UiState| s.toggle_mute())
+        .child(mic_icon);
+
+    let leave_button = IconButton::new(&EXIT)
+        .variant(IconButtonVariant::GhostDanger)
+        .side(34.0)
+        .label("离开")
+        .disabled(!joined)
+        .on_press(|s: &mut UiState| s.leave_voice())
+        .build(k)
+        .key("footer-leave");
+
+    let controls = row()
+        .key("footer-controls")
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(mic_button)
+        .child(el().grow(1.0))
+        .child(leave_button);
+
+    col()
+        .key("footer")
+        .w_full()
+        .gap(6.0)
+        .px(14.0)
+        .py(8.0)
+        .fill(c.layer_02)
+        .border(1.0, c.border_base)
+        .child(top)
+        .child(volume_row)
+        .child(controls)
+}
+
+fn dialog_footer(k: &Kit, confirm_label: &str, danger: bool, submitting: bool) -> El {
+    let cancel = Button::new("取消")
+        .variant(ButtonVariant::Neutral)
+        .disabled(submitting)
+        .on_press(|s: &mut UiState| s.close_modal())
+        .build(k)
+        .key("modal-cancel");
+    let variant = if danger {
+        ButtonVariant::Danger
+    } else {
+        ButtonVariant::Submit
+    };
+    let confirm = Button::new(confirm_label)
+        .variant(variant)
+        .disabled(submitting)
+        .on_press(|s: &mut UiState| s.confirm_current_modal())
+        .build(k)
+        .key("modal-confirm");
+    row().w_full().justify_end().gap(8.0).child(cancel).child(confirm)
+}
+
+pub(crate) fn build_modal(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
+    let c = &k.c;
+    let Some(modal) = &s.modal else {
+        return;
+    };
+    let (key, title, content, footer): (String, String, El, El) = match modal {
+        ModalState::AddDomain {
+            name,
+            invite,
+            error,
+            submitting,
+        } => {
+            let name_input = TextInput::new(name)
+                .label("域名")
+                .width(None)
+                .on_edit(|s: &mut UiState| match &mut s.modal {
+                    Some(ModalState::AddDomain { name, .. }) => name,
+                    _ => unreachable!(),
+                })
+                .build(k)
+                .key("modal-domain-name");
+            let invite_input = TextInput::new(invite)
+                .label("邀请码")
+                .width(None)
+                .on_edit(|s: &mut UiState| match &mut s.modal {
+                    Some(ModalState::AddDomain { invite, .. }) => invite,
+                    _ => unreachable!(),
+                })
+                .build(k)
+                .key("modal-invite-code");
+            let mut content = col()
+                .key("modal-add-domain-body")
+                .w_full()
+                .gap(8.0)
+                .child(name_input)
+                .child(invite_input);
+            if let Some(err) = error {
+                content = content.child(text(err.clone()).font(k.ty.small).color(c.danger.fg));
+            }
+            let buttons = row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    Button::new("取消")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(*submitting)
+                        .on_press(|s: &mut UiState| s.close_modal())
+                        .build(k)
+                        .key("modal-cancel"),
+                )
+                .child(
+                    Button::new("加入")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(*submitting)
+                        .on_press(|s: &mut UiState| s.submit_add_domain_join())
+                        .build(k)
+                        .key("modal-domain-join"),
+                )
+                .child(
+                    Button::new("创建")
+                        .variant(ButtonVariant::Submit)
+                        .disabled(*submitting)
+                        .on_press(|s: &mut UiState| s.submit_add_domain_create())
+                        .build(k)
+                        .key("modal-domain-create"),
+                );
+            (
+                "modal-add-domain".to_string(),
+                "创建或加入域".to_string(),
+                content,
+                buttons,
+            )
+        }
+        ModalState::CreateChannel {
+            name,
+            error,
+            submitting,
+            ..
+        } => {
+            let state = &s.modal;
+            let name_input = TextInput::new(name)
+                .label("频道名")
+                .width(None)
+                .on_edit(|s: &mut UiState| match &mut s.modal {
+                    Some(ModalState::CreateChannel { name, .. }) => name,
+                    _ => unreachable!("创建频道弹层"),
+                })
+                .build(k)
+                .key("modal-name");
+            let _ = state;
+            let mut content = col().w_full().gap(8.0).child(name_input);
+            if let Some(err) = error {
+                content = content.child(text(err.clone()).font(k.ty.small).color(c.danger.fg));
+            }
+            (
+                "modal-create-channel".to_string(),
+                "新建频道".to_string(),
+                content,
+                dialog_footer(k, "创建", false, *submitting),
+            )
+        }
+        ModalState::RenameDomain { name, error, submitting, .. } => {
+            let name_input = TextInput::new(name)
+                .label("域名")
+                .width(None)
+                .on_edit(|s: &mut UiState| match &mut s.modal {
+                    Some(ModalState::RenameDomain { name, .. }) => name,
+                    _ => unreachable!("重命名域弹层"),
+                })
+                .build(k)
+                .key("modal-name");
+            let mut content = col().w_full().gap(8.0).child(name_input);
+            if let Some(err) = error {
+                content = content.child(text(err.clone()).font(k.ty.small).color(c.danger.fg));
+            }
+            (
+                "modal-rename-domain".to_string(),
+                "重命名域".to_string(),
+                content,
+                dialog_footer(k, "保存", false, *submitting),
+            )
+        }
+        ModalState::RenameChannel { name, error, submitting, .. } => {
+            let name_input = TextInput::new(name)
+                .label("频道名")
+                .width(None)
+                .on_edit(|s: &mut UiState| match &mut s.modal {
+                    Some(ModalState::RenameChannel { name, .. }) => name,
+                    _ => unreachable!("重命名频道弹层"),
+                })
+                .build(k)
+                .key("modal-name");
+            let mut content = col().w_full().gap(8.0).child(name_input);
+            if let Some(err) = error {
+                content = content.child(text(err.clone()).font(k.ty.small).color(c.danger.fg));
+            }
+            (
+                "modal-rename-channel".to_string(),
+                "重命名频道".to_string(),
+                content,
+                dialog_footer(k, "保存", false, *submitting),
+            )
+        }
+        ModalState::Confirm {
+            action,
+            error,
+            submitting,
+        } => {
+            let (title, confirm_label) = match action {
+                ConfirmAction::DeleteChannel { .. } => ("删除频道？", "删除"),
+                ConfirmAction::DeleteDomain { .. } => ("删除域？", "删除"),
+                ConfirmAction::LeaveDomain { .. } => ("退出域？", "退出"),
+                ConfirmAction::RotateInvite { .. } => ("重置邀请码？", "重置"),
+                ConfirmAction::ResetIdentity => ("重置本机身份？", "重置"),
+            };
+            let mut content = col().key("modal-confirm-body").w_full().gap(6.0);
+            if let Some(err) = error {
+                content = content.child(text(err.clone()).font(k.ty.small).color(c.danger.fg));
+            }
+            (
+                "modal-confirm".to_string(),
+                title.to_string(),
+                content,
+                dialog_footer(k, confirm_label, true, *submitting),
+            )
+        }
+    };
+
+    Dialog::new(key, title)
+        .open(true)
+        .fit()
+        .width(300.0)
+        .close_button(false)
+        .on_close(|s: &mut UiState| s.close_modal())
+        .child(content)
+        .footer(footer)
+        .build(k, layer);
+}
+
+impl UiState {
+    /// 弹层确认按钮统一入口（根据当前弹层类型分发）。
+    pub fn confirm_current_modal(&mut self) {
+        match &self.modal {
+            Some(ModalState::CreateChannel { .. }) => self.submit_create_channel(),
+            Some(ModalState::RenameDomain { .. }) => self.submit_rename_domain(),
+            Some(ModalState::RenameChannel { .. }) => self.submit_rename_channel(),
+            Some(ModalState::Confirm { .. }) => self.confirm_modal(),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ApiError;
+    use crate::clipboard::MemoryClipboard;
+    use crate::session::runner::SessionEvent;
+    use crate::session::snapshot::{ConnectionQuality, ConnectionState};
+    use crate::ui::icons::{SignalColor, signal_visual};
+    use crate::ui::state::{
+        Page, WARN_DENOISE_UNAVAILABLE, WARN_MIC_UNAVAILABLE,
+        WARN_OUTPUT_UNAVAILABLE, WARN_RECONNECTING, fake_session,
+    };
+    use crate::ui::SCENES;
+    use rune::a11y::{Action, ActionData};
+    use rune::{Env, Runtime};
+
+    const SIZE: (f32, f32) = (420.0, 640.0);
+
+    fn runtime(mut state: UiState) -> Runtime<UiState> {
+        if state.token_base == crate::ui::state::default_token_url() {
+            state.token_base = "http://127.0.0.1:1".to_string();
+        }
+        let mut rt = Runtime::new(state, crate::ui::view, SIZE, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn runtime_scene(name: &str) -> Runtime<UiState> {
+        let mut state = UiState::default();
+        let (_, f) = SCENES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("缺少场景 {name}"));
+        f(&mut state);
+        runtime(state)
+    }
+
+    fn has_key(rt: &Runtime<UiState>, key: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+    }
+
+    fn find_el(rt: &Runtime<UiState>, key: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("找不到元素 {key}"))
+    }
+
+    fn click(rt: &mut Runtime<UiState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("找不到元素 {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    fn double_click(rt: &mut Runtime<UiState>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("找不到元素 {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    fn a11y_text(rt: &Runtime<UiState>) -> String {
+        rt.accessibility_json().to_string()
+    }
+
+    fn member_snapshot(channel: &str, speaking_remote: bool, muted_local: bool, level: f32) -> crate::session::snapshot::RoomSnapshot {
+        let members = vec![
+            crate::ui::state::member("u1", "小明", true, muted_local, false),
+            crate::ui::state::member("u2", "阿强", false, false, speaking_remote),
+            crate::ui::state::member("u3", "小美", false, true, false),
+        ];
+        let mut snap = crate::ui::state::snapshot_with_quality(
+            channel,
+            ConnectionState::Connected,
+            ConnectionQuality::Excellent,
+            members,
+        );
+        snap.meter_db = crate::ui::state::dbfs_from_level(level);
+        snap
+    }
+
+    #[test]
+    fn home_channels_renders_two_columns_avatars_channels_and_members() {
+        let rt = runtime_scene("home-channels");
+        for key in [
+            "main-page",
+            "main-rail",
+            "domain-rail-list",
+            "domain-avatar-d1",
+            "domain-avatar-d2",
+            "domain-menu-btn-d1",
+            "add-domain-btn",
+            "open-settings",
+            "domain-header",
+            "domain-title",
+            "channel-list",
+            "channel-c1",
+            "channel-c2",
+            "channel-empty-c2",
+            "footer",
+            "footer-nickname",
+            "connection-quality",
+            "master-volume-slider",
+            "footer-mute",
+            "footer-leave",
+        ] {
+            assert!(has_key(&rt, key), "主页面缺少元素 {key}");
+        }
+        let tree = a11y_text(&rt);
+        for needle in ["开", "N", "开黑基地", "大厅", "二队", "阿强", "小美", "小明"] {
+            assert!(tree.contains(needle), "主页面缺少 {needle}: {tree}");
+        }
+        // 未加入频道不显示实时说话/静音状态与成员音量入口
+        assert!(!has_key(&rt, "member-speaking-u2"));
+        assert!(!has_key(&rt, "member-muted-u3"));
+        assert!(!has_key(&rt, "member-volume-btn-u2"));
+        assert!(!tree.contains("说话中"));
+        assert!(!tree.contains("双击"));
+        // 普通成员看不到邀请码与新建频道
+        assert!(!has_key(&rt, "invite-code"));
+        assert!(!has_key(&rt, "create-channel-btn"));
+    }
+
+    #[test]
+    fn owner_home_shows_invite_and_create_channel() {
+        let rt = runtime_scene("home-owner");
+        assert!(has_key(&rt, "invite-code"));
+        assert!(has_key(&rt, "create-channel-btn"));
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("INV8K2"));
+        assert!(tree.contains("邀请码"));
+    }
+
+    #[test]
+    fn domain_avatar_click_switches_selected_domain() {
+        let mut rt = runtime_scene("home-channels");
+        click(&mut rt, "domain-avatar-d2");
+        assert_eq!(rt.state.selected_domain_id.as_deref(), Some("d2"));
+    }
+
+    #[test]
+    fn domain_three_dot_menu_permissions_and_no_switch_or_join() {
+        // 普通成员域菜单
+        let mut rt = runtime_scene("home-channels");
+        click(&mut rt, "domain-menu-btn-d1");
+        assert!(rt.state.is_domain_menu_open("d1"));
+        assert_eq!(rt.state.selected_domain_id.as_deref(), Some("d1"));
+        assert!(!rt.state.is_joining());
+        for key in ["domain-menu-copy-name-d1", "domain-menu-leave-d1"] {
+            assert!(has_key(&rt, key), "成员域菜单缺少 {key}");
+        }
+        for key in [
+            "domain-menu-create-channel-d1",
+            "domain-menu-rename-d1",
+            "domain-menu-copy-invite-d1",
+            "domain-menu-rotate-invite-d1",
+            "domain-menu-delete-d1",
+        ] {
+            assert!(!has_key(&rt, key), "成员不应看到 {key}");
+        }
+        // 打开另一个菜单时互斥：模态菜单先拦截外部点击，旧菜单关闭，最多只剩新菜单或全关
+        click(&mut rt, "channel-menu-btn-c1");
+        assert!(!rt.state.is_domain_menu_open("d1"));
+        if !rt.state.is_channel_menu_open("c1") {
+            click(&mut rt, "channel-menu-btn-c1");
+        }
+        assert!(rt.state.is_channel_menu_open("c1"));
+        // 关闭
+        rt.update(|s, _| s.close_menu());
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(!has_key(&rt, "channel-menu-join-c1"));
+
+        // 域主域菜单
+        let mut rt = runtime_scene("home-owner");
+        click(&mut rt, "domain-menu-btn-d1");
+        for key in [
+            "domain-menu-create-channel-d1",
+            "domain-menu-rename-d1",
+            "domain-menu-copy-invite-d1",
+            "domain-menu-rotate-invite-d1",
+            "domain-menu-delete-d1",
+        ] {
+            assert!(has_key(&rt, key), "域主域菜单缺少 {key}");
+        }
+        assert!(!has_key(&rt, "domain-menu-leave-d1"));
+        assert!(!has_key(&rt, "domain-menu-copy-name-d1"));
+    }
+
+    #[test]
+    fn channel_menu_join_leave_copy_and_owner_items() {
+        let mut rt = runtime_scene("home-channels");
+        click(&mut rt, "channel-menu-btn-c1");
+        assert!(rt.state.is_channel_menu_open("c1"));
+        for key in ["channel-menu-join-c1", "channel-menu-copy-c1"] {
+            assert!(has_key(&rt, key), "频道菜单缺少 {key}");
+        }
+        assert!(!has_key(&rt, "channel-menu-leave-c1"));
+        assert!(!has_key(&rt, "channel-menu-rename-c1"));
+        assert!(!has_key(&rt, "channel-menu-delete-c1"));
+        // 选择“加入频道”只加入，不切页
+        click(&mut rt, "channel-menu-join-c1");
+        assert!(rt.state.is_joining());
+        assert_eq!(rt.state.page, Page::Main);
+        assert!(rt.state.is_channel_menu_open("c1") == false);
+
+        // 域主频道菜单额外有重命名、删除；当前频道显示离开
+        let mut rt = runtime_scene("home-owner");
+        rt.state.session = Some(fake_session());
+        rt.state.apply_snapshot(member_snapshot("c1", false, false, 0.0));
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "channel-menu-btn-c1");
+        assert!(has_key(&rt, "channel-menu-leave-c1"));
+        assert!(!has_key(&rt, "channel-menu-join-c1"));
+        assert!(has_key(&rt, "channel-menu-rename-c1"));
+        assert!(has_key(&rt, "channel-menu-delete-c1"));
+    }
+
+    #[test]
+    fn double_click_channel_joins_and_stays_on_main() {
+        let mut rt = runtime_scene("home-channels");
+        // 单击不加入
+        click(&mut rt, "channel-open-c2");
+        assert!(!rt.state.is_joining());
+        double_click(&mut rt, "channel-open-c2");
+        assert!(rt.state.is_joining(), "双击频道应进入加入中");
+        assert_eq!(rt.state.joining_channel_id.as_deref(), Some("c2"));
+        assert_eq!(rt.state.page, Page::Main);
+        // 加入中重复双击不改变目标
+        let mut rt2 = runtime_scene("home-channels");
+        rt2.state.joining_channel_id = Some("c1".into());
+        rt2.invalidate();
+        rt2.frame(0.0);
+        double_click(&mut rt2, "channel-open-c2");
+        assert_eq!(rt2.state.joining_channel_id.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn footer_signal_bars_quality_colors_and_disabled_states() {
+        // 映射函数
+        assert_eq!(signal_visual(ConnectionQuality::Excellent, false, true).bars, 4);
+        assert_eq!(signal_visual(ConnectionQuality::Excellent, false, true).color, SignalColor::Green);
+        assert_eq!(signal_visual(ConnectionQuality::Good, false, true).bars, 3);
+        assert_eq!(signal_visual(ConnectionQuality::Poor, false, true).bars, 2);
+        assert_eq!(signal_visual(ConnectionQuality::Lost, false, true).bars, 1);
+        assert_eq!(signal_visual(ConnectionQuality::Lost, false, true).color, SignalColor::Red);
+        assert_eq!(signal_visual(ConnectionQuality::Unknown, false, false).bars, 0);
+        assert_eq!(signal_visual(ConnectionQuality::Unknown, false, false).label, "未连接");
+        assert_eq!(signal_visual(ConnectionQuality::Excellent, true, true).bars, 2);
+        assert_eq!(signal_visual(ConnectionQuality::Excellent, true, true).label, "重连中");
+
+        // 未加入：灰色空闲、静音/离开禁用
+        let rt = runtime_scene("home-channels");
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("未连接"));
+        assert!(!tree.contains("优秀"));
+        assert!(find_el(&rt, "footer-leave").disabled, "未加入离开按钮禁用");
+        let mute = find_el(&rt, "footer-mute");
+        assert!(mute.disabled, "未加入静音键禁用");
+        assert_eq!(find_el(&rt, "footer-mic-icon-fill").rect[3], 0.0);
+        for i in 0..4 {
+            assert!(has_key(&rt, &format!("connection-quality-bar-{i}")));
+        }
+
+        // 良好：3 格青绿色，第 4 格灰色
+        let mut state = UiState::default();
+        crate::ui::scene_home_in_voice(&mut state);
+        state.apply_snapshot(crate::ui::state::snapshot_with_quality(
+            "c1",
+            ConnectionState::Connected,
+            ConnectionQuality::Good,
+            vec![crate::ui::state::member("u1", "小明", true, false, false)],
+        ));
+        let rt = runtime(state);
+        let active = find_el(&rt, "connection-quality-bar-2").fill;
+        let inactive = find_el(&rt, "connection-quality-bar-3").fill;
+        assert_ne!(active, inactive, "激活柱条与灰色柱条颜色不同");
+        assert!(a11y_text(&rt).contains("良好"));
+
+        // 重连中：橙色 2 格
+        let rt = runtime_scene("home-reconnecting");
+        assert!(a11y_text(&rt).contains("重连中"));
+        let active = find_el(&rt, "connection-quality-bar-1").fill;
+        let inactive = find_el(&rt, "connection-quality-bar-2").fill;
+        assert_ne!(active, inactive);
+    }
+
+    #[test]
+    fn footer_mic_fill_and_mute_leave_controls() {
+        let rt = runtime_scene("home-speaking");
+        let fill = find_el(&rt, "footer-mic-icon-fill");
+        assert!(
+            (fill.rect[3] - 0.72 * 16.0).abs() < 0.6,
+            "麦克风图标内部填充应随电平变化：{}",
+            fill.rect[3]
+        );
+        assert!(a11y_text(&rt).contains("阿强") || a11y_text(&rt).contains("小明"));
+        // 静音按钮点击立即切换并归零填充
+        let mut rt = rt;
+        click(&mut rt, "footer-mute");
+        assert!(rt.state.local_muted);
+        rt.invalidate();
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(find_el(&rt, "footer-mic-icon-fill").rect[3], 0.0);
+        assert!(has_key(&rt, "footer-mic-icon-slash"));
+        click(&mut rt, "footer-mute");
+        assert!(!rt.state.local_muted);
+
+        // 静音场景
+        let rt = runtime_scene("home-muted");
+        assert_eq!(find_el(&rt, "footer-mic-icon-fill").rect[3], 0.0);
+        assert!(has_key(&rt, "footer-mic-icon-slash"));
+        assert!(a11y_text(&rt).contains("小明"));
+        // 已加入：离开可用
+        assert!(!find_el(&rt, "footer-leave").disabled);
+    }
+
+    #[test]
+    fn master_volume_slider_and_value() {
+        let mut state = UiState::default();
+        crate::ui::scene_home_in_voice(&mut state);
+        let mut rt = runtime(state);
+        assert_eq!(rt.state.master_volume, 100);
+        assert!(rt.accessibility_action(
+            "master-volume-slider",
+            Action::SetValue,
+            Some(ActionData::NumericValue(35.0)),
+        ));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.master_volume, 35);
+        assert!(a11y_text(&rt).contains("35%"));
+        // 新语音会话恢复默认 100（通过 Ended 路径）
+        rt.state.session = Some(fake_session());
+        rt.state.apply_session_event(SessionEvent::Ended(crate::session::runner::EndReason::Left));
+        assert_eq!(rt.state.master_volume, 100);
+    }
+
+    #[test]
+    fn joined_members_speaking_muted_and_volume_ui() {
+        let mut state = UiState::default();
+        crate::ui::scene_home_speaking(&mut state);
+        let prefs_root = std::env::temp_dir().join(format!("nbspeak-main-ui-prefs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefs_root);
+        state.set_prefs_root(prefs_root.clone());
+        let mut rt = runtime(state);
+        // 说话高亮来自快照活跃说话人集合
+        assert!(has_key(&rt, "member-speaking-u2"));
+        assert!(!has_key(&rt, "member-speaking-u1"));
+        let speaking_fill = find_el(&rt, "member-u2").fill;
+        let idle_fill = find_el(&rt, "member-u3").fill;
+        assert_ne!(speaking_fill, idle_fill);
+        // 本机“我”、静音标记
+        assert!(has_key(&rt, "member-me-u1"));
+        assert!(has_key(&rt, "member-muted-u3"));
+        assert!(!has_key(&rt, "member-volume-btn-u1"), "本机无成员音量");
+        assert!(has_key(&rt, "member-volume-btn-u2"));
+        // 展开远端成员音量面板
+        click(&mut rt, "member-volume-btn-u2");
+        assert_eq!(rt.state.volume_panel_member.as_deref(), Some("u2"));
+        assert!(has_key(&rt, "member-volume-slider-u2"));
+        let node = rt
+            .accessibility_json();
+        // 通过无障碍设值调整成员音量
+        assert!(rt.accessibility_action(
+            "member-volume-slider-u2",
+            Action::SetValue,
+            Some(ActionData::NumericValue(40.0)),
+        ));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.member_volume("u2"), 40);
+        assert_eq!(rt.state.member_volume("u3"), 100, "不同成员互不影响");
+        assert_eq!(crate::audio_prefs::AudioPrefs::load(&prefs_root).volume_for("u2"), 40);
+        assert!(rt.accessibility_json().to_string().contains("40%"));
+        // 再次点击收起
+        click(&mut rt, "member-volume-btn-u2");
+        assert_eq!(rt.state.volume_panel_member, None);
+        let _ = &node;
+        let _ = std::fs::remove_dir_all(&prefs_root);
+    }
+
+    #[test]
+    fn warnings_area_supports_multiple_and_reconnect() {
+        let rt = runtime_scene("home-denoise-warn");
+        assert!(has_key(&rt, "main-warnings"));
+        assert!(a11y_text(&rt).contains(WARN_DENOISE_UNAVAILABLE));
+
+        let mut state = UiState::default();
+        crate::ui::scene_home_in_voice(&mut state);
+        state.set_warnings(vec![
+            WARN_DENOISE_UNAVAILABLE.to_string(),
+            WARN_MIC_UNAVAILABLE.to_string(),
+            WARN_OUTPUT_UNAVAILABLE.to_string(),
+        ]);
+        let rt = runtime(state);
+        let tree = a11y_text(&rt);
+        for (i, warning) in [
+            WARN_DENOISE_UNAVAILABLE,
+            WARN_MIC_UNAVAILABLE,
+            WARN_OUTPUT_UNAVAILABLE,
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(has_key(&rt, &format!("main-warning-{i}")));
+            assert!(tree.contains(warning));
+        }
+
+        let rt = runtime_scene("home-reconnecting");
+        let tree = a11y_text(&rt);
+        assert!(tree.contains(WARN_RECONNECTING));
+        // 重连中成员列表保留
+        assert!(has_key(&rt, "member-u1"));
+        assert!(has_key(&rt, "member-u2"));
+    }
+
+    #[test]
+    fn copy_invite_channel_name_feedback_and_clipboard() {
+        let clipboard = MemoryClipboard::new();
+        let shared = clipboard.shared();
+        let mut state = UiState::default();
+        crate::ui::scene_home_owner(&mut state);
+        state.set_clipboard(Box::new(clipboard));
+        let mut rt = runtime(state);
+        click(&mut rt, "domain-menu-btn-d1");
+        click(&mut rt, "domain-menu-copy-invite-d1");
+        assert!(shared.lock().unwrap().as_deref() == Some("INV8K2"));
+        assert!(rt.state.menu.is_none());
+        assert!(has_key(&rt, "copied-feedback"), "应显示已复制反馈");
+        assert!(a11y_text(&rt).contains("已复制"));
+
+        click(&mut rt, "channel-menu-btn-c2");
+        click(&mut rt, "channel-menu-copy-c2");
+        assert_eq!(shared.lock().unwrap().as_deref(), Some("二队"));
+    }
+
+    #[test]
+    fn modal_validation_and_confirm_cancel_flows() {
+        // 新建频道弹层：空白拦截
+        let mut rt = runtime_scene("home-owner");
+        click(&mut rt, "create-channel-btn");
+        assert!(has_key(&rt, "modal-create-channel-dialog"));
+        click(&mut rt, "modal-confirm");
+        assert!(a11y_text(&rt).contains("频道名不能为空"));
+        // 取消无变化
+        click(&mut rt, "modal-cancel");
+        assert!(!has_key(&rt, "modal-create-channel-dialog"));
+        assert_eq!(rt.state.detail.as_ref().unwrap().channels.len(), 2);
+
+        // 重命名域弹层预填并校验
+        click(&mut rt, "domain-menu-btn-d1");
+        click(&mut rt, "domain-menu-rename-d1");
+        assert!(has_key(&rt, "modal-rename-domain-dialog"));
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("开黑基地"));
+        click(&mut rt, "modal-cancel");
+
+        // 删除频道确认取消
+        click(&mut rt, "channel-menu-btn-c2");
+        click(&mut rt, "channel-menu-delete-c2");
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("删除频道？"));
+        assert!(tree.contains("取消"));
+        assert!(tree.contains("删除"));
+        assert!(!tree.contains("确定要删除"), "确认弹层不得含说明段落");
+        click(&mut rt, "modal-cancel");
+        assert!(rt.state.detail.as_ref().unwrap().channels.iter().any(|c| c.channel_id == "c2"));
+
+        // 退出域确认
+        let mut rt = runtime_scene("home-channels");
+        click(&mut rt, "domain-menu-btn-d1");
+        click(&mut rt, "domain-menu-leave-d1");
+        assert!(a11y_text(&rt).contains("退出域？"));
+        click(&mut rt, "modal-cancel");
+        assert_eq!(rt.state.domains.len(), 2);
+    }
+
+    #[test]
+    fn menu_delete_and_leave_clear_voice_and_update_ui() {
+        let mut state = UiState::default();
+        crate::ui::scene_home_in_voice(&mut state);
+        let mut rt = runtime(state);
+        rt.state.apply_delete_channel_result("c1", Ok(()));
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(!rt.state.is_joined());
+        assert!(!rt.state.detail.as_ref().unwrap().channels.iter().any(|c| c.channel_id == "c1"));
+        assert!(a11y_text(&rt).contains("未连接"));
+    }
+
+    #[test]
+    fn menu_operation_401_clears_identity_and_returns_to_identity_setup() {
+        let mut rt = runtime_scene("home-owner");
+        click(&mut rt, "domain-menu-btn-d1");
+        click(&mut rt, "domain-menu-rename-d1");
+        rt.state
+            .apply_rename_domain_result(Err(ApiError::Unauthorized));
+        rt.invalidate();
+        rt.frame(0.0);
+        assert_eq!(rt.state.page, Page::IdentitySetup);
+        assert!(rt.state.menu.is_none());
+        assert!(rt.state.modal.is_none());
+        assert!(rt.state.user_id.is_none());
+        assert!(has_key(&rt, "identity-page"));
+        assert!(a11y_text(&rt).contains("本机身份已失效"));
+    }
+
+    #[test]
+    fn add_domain_and_settings_navigation() {
+        let mut rt = runtime_scene("home-empty");
+        click(&mut rt, "add-domain-btn");
+        assert!(has_key(&rt, "modal-add-domain-dialog"));
+        assert!(has_key(&rt, "modal-domain-name"));
+        assert!(has_key(&rt, "modal-invite-code"));
+        click(&mut rt, "modal-cancel");
+        click(&mut rt, "open-settings");
+        assert_eq!(rt.state.page, Page::Settings);
+        assert!(has_key(&rt, "settings-page"));
+    }
+
+    #[test]
+    fn all_scenes_render_concise_ui_without_manual_text() {
+        let forbidden = [
+            "双击", "教程", "说明", "操作步骤", "请先", "已知限制", "正在加入房间",
+            "连接质量：", "本机电平", "说话中", "使用说明", "提示：",
+        ];
+        for name in [
+            "identity-setup",
+            "home-empty",
+            "home-channels",
+            "home-owner",
+            "home-in-voice",
+            "home-speaking",
+            "home-muted",
+            "home-denoise-warn",
+            "home-reconnecting",
+            "settings-default",
+        ] {
+            let rt = runtime_scene(name);
+            let tree = a11y_text(&rt);
+            for needle in forbidden {
+                assert!(
+                    !tree.contains(needle),
+                    "场景 {name} 不应出现说明/长文案 {needle}: {tree}"
+                );
+            }
+        }
+    }
+}
+
+

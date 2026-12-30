@@ -9,6 +9,7 @@ ContainerName=nbspeak-server
 Network=host
 EnvironmentFile=/etc/nbspeak/server.env
 Volume=/var/lib/nbspeak/releases:/var/lib/nbspeak/releases:ro
+Volume=/var/lib/nbspeak/data:/var/lib/nbspeak/data
 
 [Service]
 Restart=always

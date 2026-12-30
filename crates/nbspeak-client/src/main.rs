@@ -30,6 +30,9 @@ fn main() {
         }
         return;
     }
+    let tooling = args.iter().any(|arg| {
+        matches!(arg.as_str(), "--snap" | "--tree" | "--script")
+    });
     let spec = AppSpec {
         scenes: SCENES,
         ..AppSpec::new("nbspeak", (420.0, 640.0), UiState::default, ui::view)
@@ -39,6 +42,9 @@ fn main() {
     app.init(move || {
         let mut state = UiState::default();
         state.app_handle = Some(handle);
+        if !tooling {
+            state.init_from_storage();
+        }
         state
     })
     .on_close_request(ui::on_close_request)

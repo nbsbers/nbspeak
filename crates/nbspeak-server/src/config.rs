@@ -8,6 +8,7 @@ pub const DEFAULT_API_KEY: &str = "devkey";
 pub const DEFAULT_API_SECRET: &str = "secret";
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 pub const DEFAULT_UPDATE_DIR: &str = "/var/lib/nbspeak/releases";
+pub const DEFAULT_DATA_DIR: &str = "data";
 
 #[derive(Clone)]
 pub struct Config {
@@ -16,6 +17,7 @@ pub struct Config {
     pub api_secret: String,
     pub bind_addr: SocketAddr,
     pub update_dir: PathBuf,
+    pub data_dir: PathBuf,
 }
 
 // secret 不随 Debug 输出泄露
@@ -27,6 +29,7 @@ impl std::fmt::Debug for Config {
             .field("api_secret", &"<redacted>")
             .field("bind_addr", &self.bind_addr)
             .field("update_dir", &self.update_dir)
+            .field("data_dir", &self.data_dir)
             .finish()
     }
 }
@@ -54,12 +57,18 @@ impl Config {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_UPDATE_DIR));
+        let data_dir = lookup("DATA_DIR")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
         Ok(Config {
             livekit_url,
             api_key,
             api_secret,
             bind_addr,
             update_dir,
+            data_dir,
         })
     }
 }
@@ -108,6 +117,19 @@ mod tests {
         assert_eq!(cfg.api_secret, "secret");
         assert_eq!(cfg.bind_addr.to_string(), "127.0.0.1:8787");
         assert_eq!(cfg.update_dir, PathBuf::from(DEFAULT_UPDATE_DIR));
+        assert_eq!(cfg.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
+    }
+
+    #[test]
+    fn explicit_data_dir_is_used() {
+        let cfg = cfg_from(&[("DATA_DIR", "/var/lib/nbspeak/data")]).expect("显式 DATA_DIR 必须成功");
+        assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/nbspeak/data"));
+    }
+
+    #[test]
+    fn blank_data_dir_falls_back_to_default() {
+        let cfg = cfg_from(&[("DATA_DIR", "   ")]).expect("空白 DATA_DIR 使用默认值");
+        assert_eq!(cfg.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
     }
 
     #[test]
