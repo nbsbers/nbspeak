@@ -9,7 +9,8 @@ use rune_kit::{
 use crate::api::ChannelDetail;
 use crate::session::snapshot::Member;
 use crate::ui::icons::{
-    DOTS, EXIT, PLUS, SETTINGS, SPEAKER, display_level, mic_level_icon, signal_bars,
+    DOTS, EXIT, PLUS, SETTINGS, SPEAKER, display_level, mic_level_icon, muted_member_icon,
+    signal_bars,
 };
 use crate::ui::state::{
     ConfirmAction, ModalState, UiState, domain_avatar_char,
@@ -20,7 +21,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let c = &k.c;
     let mut layer: Vec<El> = Vec::new();
 
-    let rail = build_rail(s, &k, &mut layer);
+    let rail = build_rail(s, &k);
     let right = build_right(s, &k, &mut layer);
     let page = row()
         .key("main-page")
@@ -35,7 +36,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     rune_kit::root(page, layer)
 }
 
-fn build_rail(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn build_rail(s: &UiState, k: &Kit) -> El {
     let c = &k.c;
     let mut rail = col()
         .key("main-rail")
@@ -55,7 +56,6 @@ fn build_rail(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         let selected = s.selected_domain_id.as_deref() == Some(domain.domain_id.as_str());
         let avatar_text = domain_avatar_char(&domain.name);
         let id_avatar = domain.domain_id.clone();
-        let id_menu = domain.domain_id.clone();
         let avatar = el()
             .key(format!("domain-avatar-{}", domain.domain_id))
             .size(38.0, 38.0)
@@ -71,78 +71,11 @@ fn build_rail(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .font(k.ty.ui_medium)
                     .color(if selected { c.text_contrast } else { c.text_base }),
             );
-
-        let trigger = IconButton::new(&DOTS)
-            .variant(IconButtonVariant::GhostMuted)
-            .side(20.0)
-            .label("域菜单")
-            .build(k)
-            .key(format!("domain-menu-btn-{}", domain.domain_id));
-        let mut menu = Menu::new(format!("domain-menu-{}", domain.domain_id))
-            .trigger(trigger)
-            .open(s.is_domain_menu_open(&domain.domain_id))
-            .on_close(|s: &mut UiState| s.close_menu())
-            .on_toggle(move |s: &mut UiState| {
-                if s.is_domain_menu_open(&id_menu) {
-                    s.close_menu();
-                } else {
-                    s.open_domain_menu(&id_menu);
-                }
-            });
-        if domain.is_owner {
-            let id = domain.domain_id.clone();
-            menu = menu.item(
-                MenuItem::new("新建频道")
-                    .key(format!("domain-menu-create-channel-{}", id))
-                    .on_select(move |s: &mut UiState| s.open_create_channel(&id)),
-            );
-            let id = domain.domain_id.clone();
-            menu = menu.item(
-                MenuItem::new("重命名域")
-                    .key(format!("domain-menu-rename-{}", id))
-                    .on_select(move |s: &mut UiState| s.open_rename_domain(&id)),
-            );
-            menu = menu.item(
-                MenuItem::new("复制邀请码")
-                    .key(format!("domain-menu-copy-invite-{}", domain.domain_id))
-                    .on_select(|s: &mut UiState| s.copy_invite_code()),
-            );
-            let id = domain.domain_id.clone();
-            menu = menu.item(
-                MenuItem::new("重置邀请码")
-                    .key(format!("domain-menu-rotate-invite-{}", id))
-                    .on_select(move |s: &mut UiState| s.request_rotate_invite(&id)),
-            );
-            let id = domain.domain_id.clone();
-            menu = menu.item(
-                MenuItem::new("删除域")
-                    .key(format!("domain-menu-delete-{}", id))
-                    .danger(true)
-                    .on_select(move |s: &mut UiState| s.request_delete_domain(&id)),
-            );
-        } else {
-            let id = domain.domain_id.clone();
-            menu = menu.item(
-                MenuItem::new("复制域名")
-                    .key(format!("domain-menu-copy-name-{}", domain.domain_id))
-                    .on_select(move |s: &mut UiState| s.copy_domain_name(&id)),
-            );
-            let id = domain.domain_id.clone();
-            menu = menu.item(
-                MenuItem::new("退出域")
-                    .key(format!("domain-menu-leave-{}", id))
-                    .danger(true)
-                    .on_select(move |s: &mut UiState| s.request_leave_domain(&id)),
-            );
-        }
-        let trigger_el = menu.build(k, layer);
         domains_col = domains_col.child(
             col()
                 .key(format!("domain-item-{}", domain.domain_id))
                 .items_center()
-                .gap(2.0)
-                .child(avatar)
-                .child(trigger_el),
+                .child(avatar),
         );
     }
     rail = rail.child(
@@ -180,12 +113,19 @@ fn build_right(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .py(10.0)
         .scroll(ScrollSpec { stick_bottom: false });
 
-    // 域标题与域主入口
-    let is_owner = s.detail.as_ref().map(|d| d.is_owner).unwrap_or(false);
+    // 域标题与域三点菜单（域菜单触发按钮位于右侧 header）
     let domain_name = s
         .detail
         .as_ref()
         .map(|d| d.name.clone())
+        .or_else(|| {
+            s.selected_domain_id.as_deref().and_then(|id| {
+                s.domains
+                    .iter()
+                    .find(|d| d.domain_id == id)
+                    .map(|d| d.name.clone())
+            })
+        })
         .unwrap_or_else(|| "—".to_string());
     let mut header = row()
         .key("domain-header")
@@ -200,46 +140,33 @@ fn build_right(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .grow(1.0)
                 .truncate(),
         );
-    if is_owner {
-        if let Some(code) = s.detail.as_ref().and_then(|d| d.invite_code.clone()) {
-            header = header.child(
-                row()
-                    .key("invite-code-row")
-                    .center_y()
-                    .gap(4.0)
-                    .child(text("邀请码").font(k.ty.small).color(c.text_muted))
-                    .child(
-                        text(code)
-                            .key("invite-code")
-                            .font(k.ty.small_medium)
-                            .color(c.text_base),
-                    ),
-            );
-        }
-        let domain_id = s.selected_domain_id.clone().unwrap_or_default();
-        let create = Button::new("新建频道")
-            .variant(ButtonVariant::Neutral)
-            .disabled(domain_id.is_empty())
-            .on_press(move |s: &mut UiState| s.open_create_channel(&domain_id))
-            .build(k)
-            .key("create-channel-btn");
-        header = header.child(create);
+    if let Some(domain_id) = s.selected_domain_id.clone() {
+        let owner = s
+            .detail
+            .as_ref()
+            .map(|d| d.is_owner)
+            .or_else(|| {
+                s.domains
+                    .iter()
+                    .find(|d| d.domain_id == domain_id)
+                    .map(|d| d.is_owner)
+            })
+            .unwrap_or(false);
+        let invite_code = s
+            .detail
+            .as_ref()
+            .filter(|d| d.domain_id == domain_id)
+            .and_then(|d| d.invite_code.clone());
+        header = header.child(domain_menu_trigger(
+            s,
+            &domain_id,
+            owner,
+            invite_code,
+            k,
+            layer,
+        ));
     }
     content = content.child(header);
-
-    // 快捷操作区：创建域 / 加入域
-    let quick = row()
-        .key("main-actions")
-        .w_full()
-        .gap(8.0)
-        .child(
-            Button::new("创建 / 加入域")
-                .variant(ButtonVariant::Neutral)
-                .on_press(|s: &mut UiState| s.open_add_domain())
-                .build(k)
-                .key("add-domain-inline"),
-        );
-    content = content.child(quick);
 
     // 频道列表
     let mut channels_col = col().key("channel-list").w_full().gap(8.0);
@@ -335,6 +262,84 @@ fn build_right(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .child(content)
         .child(footer)
+}
+
+fn domain_menu_trigger(
+    s: &UiState,
+    domain_id: &str,
+    is_owner: bool,
+    invite_code: Option<String>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let trigger = IconButton::new(&DOTS)
+        .variant(IconButtonVariant::GhostMuted)
+        .side(24.0)
+        .label("域菜单")
+        .build(k)
+        .key(format!("domain-menu-btn-{domain_id}"));
+    let id_toggle = domain_id.to_string();
+    let mut menu = Menu::new(format!("domain-menu-{domain_id}"))
+        .trigger(trigger)
+        .open(s.is_domain_menu_open(domain_id))
+        .on_close(|s: &mut UiState| s.close_menu())
+        .on_toggle(move |s: &mut UiState| {
+            if s.is_domain_menu_open(&id_toggle) {
+                s.close_menu();
+            } else {
+                s.open_domain_menu(&id_toggle);
+            }
+        });
+    if is_owner {
+        let id = domain_id.to_string();
+        menu = menu.item(
+            MenuItem::new("新建频道")
+                .key(format!("domain-menu-create-channel-{domain_id}"))
+                .on_select(move |s: &mut UiState| s.open_create_channel(&id)),
+        );
+        let id = domain_id.to_string();
+        menu = menu.item(
+            MenuItem::new("重命名域")
+                .key(format!("domain-menu-rename-{domain_id}"))
+                .on_select(move |s: &mut UiState| s.open_rename_domain(&id)),
+        );
+        if let Some(code) = invite_code {
+            menu = menu.item(
+                MenuItem::new("复制邀请码")
+                    .key(format!("domain-menu-copy-invite-{domain_id}"))
+                    .description(code)
+                    .on_select(|s: &mut UiState| s.copy_invite_code()),
+            );
+        }
+        let id = domain_id.to_string();
+        menu = menu.item(
+            MenuItem::new("重置邀请码")
+                .key(format!("domain-menu-rotate-invite-{domain_id}"))
+                .on_select(move |s: &mut UiState| s.request_rotate_invite(&id)),
+        );
+        let id = domain_id.to_string();
+        menu = menu.item(
+            MenuItem::new("删除域")
+                .key(format!("domain-menu-delete-{domain_id}"))
+                .danger(true)
+                .on_select(move |s: &mut UiState| s.request_delete_domain(&id)),
+        );
+    } else {
+        let id = domain_id.to_string();
+        menu = menu.item(
+            MenuItem::new("复制域名")
+                .key(format!("domain-menu-copy-name-{domain_id}"))
+                .on_select(move |s: &mut UiState| s.copy_domain_name(&id)),
+        );
+        let id = domain_id.to_string();
+        menu = menu.item(
+            MenuItem::new("退出域")
+                .key(format!("domain-menu-leave-{domain_id}"))
+                .danger(true)
+                .on_select(move |s: &mut UiState| s.request_leave_domain(&id)),
+        );
+    }
+    menu.build(k, layer)
 }
 
 fn channel_card(
@@ -542,12 +547,10 @@ fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
         );
     }
     if m.muted {
-        content = content.child(
-            text("静音")
-                .key(format!("member-muted-{}", m.identity))
-                .font(k.ty.small)
-                .color(c.text_muted),
-        );
+        content = content.child(muted_member_icon(
+            k,
+            &format!("member-muted-{}", m.identity),
+        ));
     }
     if !m.is_local {
         let id = m.identity.clone();
@@ -1034,18 +1037,33 @@ mod tests {
         assert!(!has_key(&rt, "member-volume-btn-u2"));
         assert!(!tree.contains("说话中"));
         assert!(!tree.contains("双击"));
-        // 普通成员看不到邀请码与新建频道
+        // 普通成员看不到邀请码与新建频道；右栏不放创建/加入域，左栏域头像不带三点
         assert!(!has_key(&rt, "invite-code"));
         assert!(!has_key(&rt, "create-channel-btn"));
+        assert!(!has_key(&rt, "add-domain-inline"));
+        assert!(!has_key(&rt, "domain-menu-btn-d2"));
     }
 
     #[test]
-    fn owner_home_shows_invite_and_create_channel() {
-        let rt = runtime_scene("home-owner");
-        assert!(has_key(&rt, "invite-code"));
-        assert!(has_key(&rt, "create-channel-btn"));
+    fn owner_home_actions_live_in_domain_header_menu() {
+        let mut rt = runtime_scene("home-owner");
+        // 邀请码与新建频道不在 header 常驻显示
+        assert!(!has_key(&rt, "invite-code"));
+        assert!(!has_key(&rt, "create-channel-btn"));
+        assert!(!has_key(&rt, "add-domain-inline"));
+        // 三点在右侧域 header 内
+        assert!(has_key(&rt, "domain-menu-btn-d1"));
+        let title = find_el(&rt, "domain-title");
+        let menu_btn = find_el(&rt, "domain-menu-btn-d1");
+        assert!(
+            menu_btn.rect[0] > title.rect[0],
+            "域三点菜单应在右侧 header 标题之后"
+        );
+        click(&mut rt, "domain-menu-btn-d1");
+        assert!(rt.state.is_domain_menu_open("d1"));
+        assert!(has_key(&rt, "domain-menu-create-channel-d1"));
         let tree = a11y_text(&rt);
-        assert!(tree.contains("INV8K2"));
+        assert!(tree.contains("INV8K2"), "邀请码应显示在域菜单中：{tree}");
         assert!(tree.contains("邀请码"));
     }
 
@@ -1355,9 +1373,10 @@ mod tests {
 
     #[test]
     fn modal_validation_and_confirm_cancel_flows() {
-        // 新建频道弹层：空白拦截
+        // 新建频道弹层：空白拦截（入口在域菜单）
         let mut rt = runtime_scene("home-owner");
-        click(&mut rt, "create-channel-btn");
+        click(&mut rt, "domain-menu-btn-d1");
+        click(&mut rt, "domain-menu-create-channel-d1");
         assert!(has_key(&rt, "modal-create-channel-dialog"));
         click(&mut rt, "modal-confirm");
         assert!(a11y_text(&rt).contains("频道名不能为空"));
@@ -1427,6 +1446,7 @@ mod tests {
     #[test]
     fn add_domain_and_settings_navigation() {
         let mut rt = runtime_scene("home-empty");
+        assert!(!has_key(&rt, "add-domain-inline"));
         click(&mut rt, "add-domain-btn");
         assert!(has_key(&rt, "modal-add-domain-dialog"));
         assert!(has_key(&rt, "modal-domain-name"));
