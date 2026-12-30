@@ -11,6 +11,7 @@ pub mod state;
 use rune::{Cx, El};
 
 use crate::api::{ChannelDetail, DomainDetail, DomainSummary, MemberInfo};
+use crate::audio::devices::AudioDevice;
 use crate::identity_store::StoredIdentity;
 use crate::session::snapshot::ConnectionQuality;
 use crate::session::snapshot::ConnectionState;
@@ -207,6 +208,28 @@ pub(crate) fn scene_home_reconnecting(s: &mut UiState) {
 pub(crate) fn scene_settings_default(s: &mut UiState) {
     let mut s2 = base_state();
     s2.page = Page::Settings;
+    s2.input_devices = vec![
+        AudioDevice {
+            id: "Mic (Realtek(R) Audio)".into(),
+            name: "麦克风 (Realtek(R) Audio)".into(),
+        },
+        AudioDevice {
+            id: "USB 麦克风".into(),
+            name: "USB 麦克风".into(),
+        },
+    ];
+    s2.output_devices = vec![
+        AudioDevice {
+            id: "Speakers (Realtek(R) Audio)".into(),
+            name: "扬声器 (Realtek(R) Audio)".into(),
+        },
+        AudioDevice {
+            id: "Headphones".into(),
+            name: "头戴式耳机".into(),
+        },
+    ];
+    s2.input_device = Some("USB 麦克风".into());
+    s2.output_device = Some("Headphones".into());
     *s = s2;
 }
 

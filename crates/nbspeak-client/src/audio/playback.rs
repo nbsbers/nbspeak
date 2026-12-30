@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use tokio::sync::mpsc;
 
 use super::resample::Resampler;
@@ -274,9 +274,15 @@ impl<K: Ord + Send + 'static> OutputPlayer<K> {
     ///
     /// 失败时返回 [`PlaybackError`]，调用方应显示可读错误并保持房间与麦克风可用。
     pub fn open_default(mixer: Arc<Mutex<Mixer<K>>>) -> Result<OutputPlayer<K>, PlaybackError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
+        Self::open(mixer, None)
+    }
+
+    /// 打开指定输出设备（`None`/未找到时回退系统默认），按其默认配置创建并启动输出流。
+    pub fn open(
+        mixer: Arc<Mutex<Mixer<K>>>,
+        device_id: Option<&str>,
+    ) -> Result<OutputPlayer<K>, PlaybackError> {
+        let device = crate::audio::devices::find_output_device(device_id)
             .ok_or(PlaybackError::NoOutputDevice)?;
         let supported = device
             .default_output_config()

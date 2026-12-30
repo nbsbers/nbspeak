@@ -85,18 +85,19 @@ pub struct MicSession {
 }
 
 impl MicSession {
-    /// 发布 `microphone` 轨道并启动采集（cpal 默认输入设备）、处理线程与发送任务。
+    /// 发布 `microphone` 轨道并启动采集（指定输入设备，未选/找不到时默认输入设备）、处理线程与发送任务。
     /// 任一步失败返回可读警告文本，调用方显示警告且不离开房间。
     pub async fn start(
         room: &Room,
         muted: Arc<AtomicBool>,
         threshold_db: Arc<AtomicI32>,
         meter_db: Arc<AtomicU32>,
+        input_device: Option<&str>,
         events: std_mpsc::Sender<SessionEvent>,
     ) -> Result<MicSession, String> {
         // 采集失败则完全不发布轨道
         let (cap_tx, cap_rx) = std_mpsc::sync_channel(CAPTURE_CHANNEL_CAPACITY);
-        let capture = capture::start_default_input(cap_tx)
+        let capture = capture::start_input(input_device, cap_tx)
             .map_err(|err| format!("{WARN_MIC_UNAVAILABLE}（{err}）"))?;
         let sample_rate = capture.sample_rate();
 

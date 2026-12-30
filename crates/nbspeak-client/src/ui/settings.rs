@@ -1,8 +1,11 @@
 //! 设置页：身份（昵称/重置）、麦克风（电平图标/门限）、更新。
 
 use rune::{Cx, El, col, row, text};
-use rune_kit::{Button, ButtonVariant, KitCx, Slider, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, KitCx, Select, SelectAppearance, SelectOption, Slider, TextInput,
+};
 
+use crate::audio::devices::DEFAULT_DEVICE_ID;
 use crate::update::{CLIENT_VERSION, UpdateStatus};
 use crate::ui::icons::{display_level, level_bar, mic_state_icon};
 use crate::ui::main::build_modal;
@@ -94,6 +97,93 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
+    let in_voice = s.session.is_some();
+
+    // 设备（输入/输出）
+    let input_options: Vec<SelectOption> = std::iter::once(SelectOption::new(
+        DEFAULT_DEVICE_ID,
+        "系统默认",
+    ))
+    .chain(
+        s.input_devices
+            .iter()
+            .map(|d| SelectOption::new(d.id.clone(), d.name.clone())),
+    )
+    .collect();
+    let output_options: Vec<SelectOption> = std::iter::once(SelectOption::new(
+        DEFAULT_DEVICE_ID,
+        "系统默认",
+    ))
+    .chain(
+        s.output_devices
+            .iter()
+            .map(|d| SelectOption::new(d.id.clone(), d.name.clone())),
+    )
+    .collect();
+    let input_select = Select::options("settings-input-device", input_options)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .current(Some(s.input_device_option()))
+        .label("输入设备")
+        .help(if in_voice { "语音中" } else { "输入设备" })
+        .disabled(in_voice)
+        .open_state(&s.input_device_select, |s: &mut UiState| {
+            &mut s.input_device_select
+        })
+        .on_choose(|s: &mut UiState, id, _| {
+            let next = (id != DEFAULT_DEVICE_ID).then(|| id.to_string());
+            s.set_input_device(next);
+        })
+        .build(&k, &mut layer);
+    let output_select = Select::options("settings-output-device", output_options)
+        .appearance(SelectAppearance::Field)
+        .fill()
+        .current(Some(s.output_device_option()))
+        .label("输出设备")
+        .help(if in_voice { "语音中" } else { "输出设备" })
+        .disabled(in_voice)
+        .open_state(&s.output_device_select, |s: &mut UiState| {
+            &mut s.output_device_select
+        })
+        .on_choose(|s: &mut UiState, id, _| {
+            let next = (id != DEFAULT_DEVICE_ID).then(|| id.to_string());
+            s.set_output_device(next);
+        })
+        .build(&k, &mut layer);
+    let device_section = col()
+        .key("settings-devices")
+        .w_full()
+        .gap(6.0)
+        .child(text("设备").font(k.ty.small_medium).color(c.text_muted))
+        .child(
+            row()
+                .key("settings-input-device-row")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("输入设备")
+                        .key("settings-input-device-label")
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                )
+                .child(input_select),
+        )
+        .child(
+            row()
+                .key("settings-output-device-row")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("输出设备")
+                        .key("settings-output-device-label")
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                )
+                .child(output_select),
+        );
+
     // 麦克风
     let level = display_level(s);
     let joined = s.is_joined();
@@ -143,7 +233,6 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .child(threshold_slider);
 
     // 更新
-    let in_voice = s.session.is_some();
     let update_label = if in_voice && s.page == crate::ui::Page::Settings {
         "语音中"
     } else if matches!(s.update, UpdateStatus::Idle) {
@@ -202,6 +291,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .gap(14.0)
         .child(header)
         .child(identity)
+        .child(device_section)
         .child(mic_section)
         .child(update_section);
 
@@ -295,6 +385,9 @@ mod tests {
             "settings-nickname",
             "settings-save",
             "settings-reset",
+            "settings-devices",
+            "settings-input-device-trigger",
+            "settings-output-device-trigger",
             "settings-mic",
             "settings-mic-icon",
             "settings-mic-level",
@@ -307,7 +400,21 @@ mod tests {
             assert!(has_key(&rt, key), "缺少设置元素 {key}");
         }
         let tree = a11y_text(&rt);
-        for needle in ["设置", "身份", "昵称", "麦克风", "噪声门限", "-40 dBFS", "更新", "当前版本", "检查更新"] {
+        for needle in [
+            "设置",
+            "身份",
+            "昵称",
+            "设备",
+            "输入设备",
+            "输出设备",
+            "系统默认",
+            "麦克风",
+            "噪声门限",
+            "-40 dBFS",
+            "更新",
+            "当前版本",
+            "检查更新",
+        ] {
             assert!(tree.contains(needle), "设置页缺少 {needle}: {tree}");
         }
         assert!(!has_key(&rt, "settings-error"));
@@ -315,6 +422,78 @@ mod tests {
         for forbidden in ["双击", "说明", "教程", "已知限制", "解释"] {
             assert!(!tree.contains(forbidden), "设置页不应出现说明文案 {forbidden}: {tree}");
         }
+    }
+
+    #[test]
+    fn device_select_choices_update_state_and_persist() {
+        use crate::audio::devices::AudioDevice;
+        let prefs_root = std::env::temp_dir().join(format!(
+            "nbspeak-settings-devices-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&prefs_root);
+        let mut state = settings_state();
+        state.set_prefs_root(prefs_root.clone());
+        state.input_devices = vec![
+            AudioDevice {
+                id: "mic_usb".into(),
+                name: "USB 麦克风".into(),
+            },
+            AudioDevice {
+                id: "mic_array".into(),
+                name: "阵列麦克风".into(),
+            },
+        ];
+        state.output_devices = vec![
+            AudioDevice {
+                id: "out_spk".into(),
+                name: "扬声器".into(),
+            },
+            AudioDevice {
+                id: "out_hp".into(),
+                name: "耳机".into(),
+            },
+        ];
+        let mut rt = runtime(state);
+        assert_eq!(rt.state.input_device_option(), DEFAULT_DEVICE_ID);
+        assert_eq!(rt.state.output_device_option(), DEFAULT_DEVICE_ID);
+
+        click(&mut rt, "settings-input-device-trigger");
+        assert!(rt.state.input_device_select.is_open());
+        click(&mut rt, "settings-input-device-option-mic_usb");
+        assert_eq!(rt.state.input_device.as_deref(), Some("mic_usb"));
+        assert_eq!(rt.state.input_device_option(), "mic_usb");
+        assert!(!rt.state.input_device_select.is_open());
+
+        click(&mut rt, "settings-output-device-trigger");
+        click(&mut rt, "settings-output-device-option-out_hp");
+        assert_eq!(rt.state.output_device.as_deref(), Some("out_hp"));
+        let loaded = crate::audio_prefs::AudioPrefs::load(&prefs_root);
+        assert_eq!(loaded.input_device.as_deref(), Some("mic_usb"));
+        assert_eq!(loaded.output_device.as_deref(), Some("out_hp"));
+
+        // 选回系统默认会清空设备选择并持久化
+        click(&mut rt, "settings-input-device-trigger");
+        click(&mut rt, "settings-input-device-option-__system_default__");
+        assert_eq!(rt.state.input_device, None);
+        assert_eq!(rt.state.input_device_option(), DEFAULT_DEVICE_ID);
+        let loaded = crate::audio_prefs::AudioPrefs::load(&prefs_root);
+        assert_eq!(loaded.input_device, None);
+        let _ = std::fs::remove_dir_all(&prefs_root);
+    }
+
+    #[test]
+    fn device_selects_disabled_while_in_voice() {
+        let mut state = settings_state();
+        state.session = Some(crate::ui::state::fake_session());
+        state.apply_snapshot(joined_snapshot(0.0));
+        let mut rt = runtime(state);
+        assert!(find_el(&rt, "settings-input-device-trigger").disabled);
+        assert!(find_el(&rt, "settings-output-device-trigger").disabled);
+        click(&mut rt, "settings-input-device-trigger");
+        assert!(!rt.state.input_device_select.is_open(), "语音中不可展开设备选择");
+        click(&mut rt, "settings-output-device-trigger");
+        assert!(!rt.state.output_device_select.is_open(), "语音中不可展开设备选择");
     }
 
     #[test]

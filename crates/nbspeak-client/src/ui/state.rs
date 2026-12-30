@@ -8,11 +8,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rune::{AppHandle, TextEdit};
+use rune_kit::SelectState;
 
 use crate::api::{
     ApiClient, ApiError, ChannelDetail, ChannelInfo, CreatedDomain, DomainDetail, DomainSummary,
     Profile, RegisteredIdentity,
 };
+use crate::audio::devices::{self, AudioDevice, DEFAULT_DEVICE_ID};
 use crate::audio_prefs::AudioPrefs;
 use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::identity_store::{
@@ -249,6 +251,12 @@ pub struct UiState {
     pub settings_error: Option<String>,
     pub settings_saving: bool,
     pub settings_status: Option<String>,
+    pub input_devices: Vec<AudioDevice>,
+    pub output_devices: Vec<AudioDevice>,
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub input_device_select: SelectState,
+    pub output_device_select: SelectState,
     // 反馈/桥接
     pub copied_until: Option<Instant>,
     pub last_copied: Option<String>,
@@ -299,6 +307,12 @@ impl Default for UiState {
             settings_error: None,
             settings_saving: false,
             settings_status: None,
+            input_devices: Vec::new(),
+            output_devices: Vec::new(),
+            input_device: None,
+            output_device: None,
+            input_device_select: SelectState::default(),
+            output_device_select: SelectState::default(),
             copied_until: None,
             last_copied: None,
             app_handle: None,
@@ -323,6 +337,9 @@ impl UiState {
         self.clipboard = Box::new(crate::clipboard::SystemClipboard);
         let prefs = AudioPrefs::load(&root);
         self.member_volumes = prefs.member_volumes;
+        self.input_device = prefs.input_device;
+        self.output_device = prefs.output_device;
+        self.refresh_audio_devices();
         let loaded = match self.identity_store.as_ref() {
             Some(store) => store.load(),
             None => Ok(None),
@@ -1443,6 +1460,8 @@ impl UiState {
         options.threshold_db = self.threshold;
         options.master_volume = self.master_volume;
         options.member_volumes = self.member_volumes.clone();
+        options.input_device = self.input_device.clone();
+        options.output_device = self.output_device.clone();
         match SessionHandle::try_spawn(options) {
             Ok(mut handle) => {
                 let events = if self.app_handle.is_some() {
@@ -1643,8 +1662,46 @@ impl UiState {
         };
         let prefs = AudioPrefs {
             member_volumes: self.member_volumes.clone(),
+            input_device: self.input_device.clone(),
+            output_device: self.output_device.clone(),
         };
         let _ = prefs.save(root);
+    }
+
+    // ---------- 音频设备 ----------
+
+    /// 刷新系统输入/输出设备列表（设备插拔后重新打开设置页可见）。
+    pub fn refresh_audio_devices(&mut self) {
+        self.input_devices = devices::list_input_devices();
+        self.output_devices = devices::list_output_devices();
+    }
+
+    /// 设置页输入设备下拉当前选中项 ID（缺失时回退“系统默认”）。
+    pub fn input_device_option(&self) -> &str {
+        self.input_device
+            .as_deref()
+            .filter(|id| self.input_devices.iter().any(|d| d.id == *id))
+            .unwrap_or(DEFAULT_DEVICE_ID)
+    }
+
+    /// 设置页输出设备下拉当前选中项 ID（缺失时回退“系统默认”）。
+    pub fn output_device_option(&self) -> &str {
+        self.output_device
+            .as_deref()
+            .filter(|id| self.output_devices.iter().any(|d| d.id == *id))
+            .unwrap_or(DEFAULT_DEVICE_ID)
+    }
+
+    /// 选择输入设备并持久化；`None` 表示系统默认。
+    pub fn set_input_device(&mut self, device_id: Option<String>) {
+        self.input_device = device_id;
+        self.save_audio_prefs();
+    }
+
+    /// 选择输出设备并持久化；`None` 表示系统默认。
+    pub fn set_output_device(&mut self, device_id: Option<String>) {
+        self.output_device = device_id;
+        self.save_audio_prefs();
     }
 
     pub fn toggle_volume_panel(&mut self, user_id: &str) {
@@ -1667,6 +1724,11 @@ impl UiState {
         self.settings_nickname = TextEdit::new(self.nickname.clone());
         self.settings_error = None;
         self.settings_status = None;
+        self.input_device_select.close();
+        self.output_device_select.close();
+        if self.prefs_root.is_some() {
+            self.refresh_audio_devices();
+        }
         self.invalidate_polling();
     }
 

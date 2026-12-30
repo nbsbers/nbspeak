@@ -14,6 +14,10 @@ pub const MEMBER_VOLUME_STEP: u8 = 10;
 pub struct AudioPrefs {
     #[serde(default)]
     pub member_volumes: BTreeMap<String, u8>,
+    #[serde(default)]
+    pub input_device: Option<String>,
+    #[serde(default)]
+    pub output_device: Option<String>,
 }
 
 impl AudioPrefs {
@@ -112,6 +116,21 @@ mod tests {
         let raw = std::fs::read_to_string(AudioPrefs::path_in(&root)).unwrap();
         assert!(raw.contains("u1") && raw.contains("40"));
         assert!(!raw.contains("u3"), "默认值不写入");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_and_reload_preserves_selected_devices_and_defaults_to_none() {
+        let root = temp_root("devices");
+        let mut prefs = AudioPrefs::default();
+        assert_eq!(prefs.input_device, None);
+        assert_eq!(prefs.output_device, None);
+        prefs.input_device = Some("USB 麦克风".to_string());
+        prefs.output_device = Some("头戴式耳机".to_string());
+        prefs.save(&root).unwrap();
+        let loaded = AudioPrefs::load(&root);
+        assert_eq!(loaded.input_device.as_deref(), Some("USB 麦克风"));
+        assert_eq!(loaded.output_device.as_deref(), Some("头戴式耳机"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

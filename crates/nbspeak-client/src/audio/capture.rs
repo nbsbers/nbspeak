@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 
 /// 采集回调到处理线程的同步通道容量（块数）。
@@ -87,13 +87,19 @@ impl CaptureHandle {
 }
 
 /// 打开系统默认输入设备的默认配置（共享模式）输入流并开始采集。
+pub fn start_default_input(tx: SyncSender<Vec<f32>>) -> Result<CaptureHandle, CaptureError> {
+    start_input(None, tx)
+}
+
+/// 打开指定输入设备（`None`/未找到时回退系统默认）的默认配置输入流并开始采集。
 ///
 /// 回调把设备格式归一化为单声道 f32（多声道算术平均下混），通过 `tx` 的
 /// `try_send` 发送，容量 [`CAPTURE_CHANNEL_CAPACITY`] 块；满则丢弃并计数。
-pub fn start_default_input(tx: SyncSender<Vec<f32>>) -> Result<CaptureHandle, CaptureError> {
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
+pub fn start_input(
+    device_id: Option<&str>,
+    tx: SyncSender<Vec<f32>>,
+) -> Result<CaptureHandle, CaptureError> {
+    let device = crate::audio::devices::find_input_device(device_id)
         .ok_or(CaptureError::NoInputDevice)?;
     let supported = device
         .default_input_config()

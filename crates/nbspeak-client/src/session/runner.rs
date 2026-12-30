@@ -73,6 +73,8 @@ pub struct SessionOptions {
     pub threshold_db: i32,
     pub master_volume: u8,
     pub member_volumes: BTreeMap<String, u8>,
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
 }
 
 impl SessionOptions {
@@ -88,6 +90,8 @@ impl SessionOptions {
             threshold_db: DEFAULT_THRESHOLD_DB,
             master_volume: 100,
             member_volumes: BTreeMap::new(),
+            input_device: None,
+            output_device: None,
         }
     }
 }
@@ -159,6 +163,8 @@ impl SessionHandle {
             token: options.token,
             initial_master_volume: options.master_volume,
             initial_member_volumes: options.member_volumes,
+            input_device: options.input_device,
+            output_device: options.output_device,
             commands: command_rx,
             events: event_tx,
             muted: Arc::clone(&muted),
@@ -316,6 +322,8 @@ struct SessionParams {
     token: String,
     initial_master_volume: u8,
     initial_member_volumes: BTreeMap<String, u8>,
+    input_device: Option<String>,
+    output_device: Option<String>,
     commands: tokio_mpsc::UnboundedReceiver<SessionCommand>,
     events: std_mpsc::Sender<SessionEvent>,
     muted: Arc<AtomicBool>,
@@ -356,6 +364,8 @@ async fn run_session(params: SessionParams) {
         token,
         initial_master_volume,
         initial_member_volumes,
+        input_device,
+        output_device,
         mut commands,
         events,
         muted,
@@ -458,7 +468,7 @@ async fn run_session(params: SessionParams) {
     };
 
     // 3. 音频链路：输出设备/麦克风失败只记警告，不阻断加入。
-    let mut playback = match OutputPlayer::open_default(Arc::clone(&mixer)) {
+    let mut playback = match OutputPlayer::open(Arc::clone(&mixer), output_device.as_deref()) {
         Ok(player) => PlaybackLink::new(Arc::clone(&mixer), Some(player)),
         Err(err) => {
             let _ = events.send(SessionEvent::Warning(format!(
@@ -477,6 +487,7 @@ async fn run_session(params: SessionParams) {
         Arc::clone(&muted),
         threshold_db,
         Arc::clone(&meter_db),
+        input_device.as_deref(),
         events.clone(),
     )
     .await
