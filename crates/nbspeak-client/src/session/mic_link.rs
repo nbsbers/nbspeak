@@ -295,6 +295,9 @@ mod tests {
         let muted = Arc::new(AtomicBool::new(false));
         let threshold = Arc::new(AtomicI32::new(mic::DEFAULT_THRESHOLD_DB));
         let meter = Arc::new(AtomicU32::new(mic::SILENCE_DBFS.to_bits()));
+        let mut processing = MicProcessingOptions::default();
+        // 本组测试验证链路与帧格式，关闭降噪以免真实模型并行初始化影响时序。
+        processing.chain = crate::audio::chain::client_chain(false);
         let session = MicSession::assemble(
             Arc::clone(&stub) as Arc<dyn MicOutput>,
             Arc::clone(&muted),
@@ -303,7 +306,7 @@ mod tests {
             48_000,
             Arc::clone(&threshold),
             Arc::clone(&meter),
-            MicProcessingOptions::default(),
+            processing,
             event_tx,
         );
         TestSession {

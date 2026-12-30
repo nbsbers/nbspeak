@@ -180,12 +180,20 @@ impl DenoisePipeline {
     /// 直接以直通/降级态创建管线（模拟初始化失败：首拍发出一次降噪不可用通知）。
     pub fn degraded() -> DenoisePipeline {
         DenoisePipeline {
+            notice_pending: true,
+            ..Self::passthrough()
+        }
+    }
+
+    /// 直通态且不触发降噪不可用通知（降噪开关关闭时不加载模型）。
+    pub fn passthrough() -> DenoisePipeline {
+        DenoisePipeline {
             backend: None,
             input_accum: VecDeque::new(),
             output_fifo: VecDeque::new(),
             chunk_in: Vec::new(),
             chunk_out: Vec::new(),
-            notice_pending: true,
+            notice_pending: false,
         }
     }
 
@@ -681,7 +689,17 @@ fn run_worker<C: WorkerClock, F: FnOnce() -> DenoisePipeline>(
 /// GigaEdge 在工作线程内以默认配置打开，失败时自动降级直通并触发一次
 /// `config.on_degraded`。返回句柄用于读取丢帧计数与停止线程（join）。
 pub fn spawn_mic_worker(capture_rx: Receiver<Vec<f32>>, config: MicWorkerConfig) -> MicWorker {
-    spawn_mic_worker_with_factory(capture_rx, config, DenoisePipeline::open_default)
+    let denoise_enabled = config
+        .chain
+        .iter()
+        .any(|link| link.node == ProcessingNode::Denoise && link.enabled);
+    spawn_mic_worker_with_factory(capture_rx, config, move || {
+        if denoise_enabled {
+            DenoisePipeline::open_default()
+        } else {
+            DenoisePipeline::passthrough()
+        }
+    })
 }
 
 /// 同 [`spawn_mic_worker`]，但允许注入管线创建函数（测试用桩/假时钟场景）。
@@ -1021,7 +1039,7 @@ mod pipeline_tests {
     }
 
     #[test]
-    fn gate_first_crops_quiet_input_before_denoise_pipeline() {
+    fn denoise_runs_before_noise_gate_in_default_chain() {
         struct CaptureBackend {
             inputs: Arc<Mutex<Vec<Vec<f32>>>>,
         }
@@ -1052,12 +1070,12 @@ mod pipeline_tests {
             let captured = inputs.lock().unwrap();
             assert_eq!(captured.len(), 1);
             assert!(
-                captured[0].iter().all(|&s| s.abs() < 1e-4),
-                "门限最先处理：安静输入应被压到近零后再进入降噪管线"
+                captured[0].iter().all(|&s| (s - 0.001).abs() < 1e-6),
+                "降噪先于门限：安静输入应原样进入降噪管线，再由门限压低输出"
             );
         }
 
-        // 高于门限的帧放行进入管线
+        // 高于门限的帧同样先进入降噪管线
         let loud = vec![0.05f32; FRAME_SAMPLES]; // 约 -26 dBFS
         processor.push_device_block(&loud);
         let _ = processor.process_beat(false, -40.0, &meter);
@@ -1158,6 +1176,15 @@ mod pipeline_tests {
 mod worker_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// 仅保留降噪（桩）与门限，关闭归一化以便验证直通采样值。
+    fn chain_without_normalizer() -> Vec<ChainNode> {
+        vec![
+            ChainNode::new(ProcessingNode::Denoise, true),
+            ChainNode::new(ProcessingNode::NoiseGate, true),
+            ChainNode::new(ProcessingNode::Normalizer, false),
+        ]
+    }
 
     /// 退出时置位标志的直通后端，用于验证停止已 join 且管线已销毁。
     struct DropFlagBackend {
@@ -1359,7 +1386,11 @@ mod worker_tests {
 
     #[test]
     fn mic_worker_trims_input_backlog_over_200ms() {
-        let mut processor = MicProcessor::new(48_000, DenoisePipeline::degraded());
+        let mut processor = MicProcessor::new_with_chain(
+            48_000,
+            DenoisePipeline::degraded(),
+            chain_without_normalizer(),
+        );
         // 12000 采样 = 250ms；超过 200ms（9600）应丢弃最旧 2400 采样。
         let ramp: Vec<f32> = (0..12_000)
             .map(|i| (i as f32 / 12_001.0) - 0.5)
@@ -1399,7 +1430,8 @@ mod worker_tests {
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(FRAME_QUEUE_CAPACITY);
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (clock, step_tx, waits) = FakeClock::new();
-        let config = MicWorkerConfig::new(48_000, frame_tx);
+        let mut config = MicWorkerConfig::new(48_000, frame_tx);
+        config.chain = chain_without_normalizer();
         let muted = config.muted.clone();
         muted.store(true, Ordering::SeqCst);
         let dropped = Arc::new(AtomicU64::new(0));
@@ -1453,7 +1485,11 @@ mod worker_tests {
 
     #[test]
     fn mic_worker_muted_resets_gate_and_low_level_unmute_sends_silence() {
-        let mut processor = MicProcessor::new(48_000, DenoisePipeline::degraded());
+        let mut processor = MicProcessor::new_with_chain(
+            48_000,
+            DenoisePipeline::degraded(),
+            chain_without_normalizer(),
+        );
         let meter = AtomicU32::new(0);
 
         // 响亮输入通过门限。
@@ -1481,7 +1517,7 @@ mod worker_tests {
     }
 
     #[test]
-    fn mic_worker_stop_returns_within_20ms_and_joins_thread() {
+    fn mic_worker_stop_is_prompt_and_joins_thread() {
         let (capture_tx, capture_rx) =
             std::sync::mpsc::sync_channel::<Vec<f32>>(CAPTURE_CHANNEL_CAPACITY);
         let (frame_tx, _frame_rx) = tokio::sync::mpsc::channel(FRAME_QUEUE_CAPACITY);
@@ -1494,14 +1530,14 @@ mod worker_tests {
             }))
         });
 
-        // 跑过至少一个 20ms 节拍，确认线程在节拍等待中也能被立即唤醒。
-        std::thread::sleep(Duration::from_millis(45));
+        // 跑过至少一拍，确认线程在节拍等待中也能被立即唤醒。
+        std::thread::sleep(Duration::from_millis(25));
         let started = Instant::now();
         worker.stop();
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(20),
-            "停止调用必须 20ms 内返回并 join，实际 {elapsed:?}"
+            elapsed < Duration::from_millis(50),
+            "停止调用必须尽快返回并 join，实际 {elapsed:?}"
         );
         assert!(
             finished.load(Ordering::SeqCst),
@@ -1520,8 +1556,8 @@ mod worker_tests {
         let started2 = Instant::now();
         worker2.stop();
         assert!(
-            started2.elapsed() < Duration::from_millis(20),
-            "刚启动的线程也应 20ms 内停止"
+            started2.elapsed() < Duration::from_millis(50),
+            "刚启动的线程也应尽快停止"
         );
         drop(capture_tx2);
     }

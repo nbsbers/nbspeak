@@ -4,6 +4,10 @@
 use std::ffi::{c_char, c_void, CString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 临时配置文件名序号（避免并发初始化时同名临时文件互相删除）。
+static TEMP_CONFIG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 垫片错误码（与 native/gigaedge_shim.c 保持一致）。
 const GEE_SHIM_OK: i32 = 0;
@@ -153,11 +157,12 @@ impl GigaEdge {
         let backend_c = CString::new(backend_dir.to_string_lossy().as_ref())
             .map_err(|_| GigaEdgeError::BadArgs)?;
 
-        // 临时配置（采集线程串行创建上下文）
+        // 临时配置（每次初始化使用唯一文件名，避免并发测试或重入时互相覆盖/删除）
+        let seq = TEMP_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_config = std::env::temp_dir().join(format!(
             "nbspeak-gigaedge-{}-{}.yaml",
             std::process::id(),
-            config_path.len()
+            seq
         ));
         std::fs::write(&temp_config, adjusted).map_err(|_| GigaEdgeError::Init)?;
 
