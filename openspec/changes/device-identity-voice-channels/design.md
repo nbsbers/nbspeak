@@ -17,6 +17,7 @@
 - 用设备身份建立稳定 `user_id` 与昵称，所有后续登录方式共用同一用户标识和不透明凭证协议。
 - 提供域、邀请码成员关系、语音频道管理、集中式权限校验和 LiveKit 在线成员展示。
 - 客户端提供身份设置页、双栏主页面与设置页；双栏主页面持续展示域、频道、成员与底部控制栏，语音会话不切换页面。
+- 域头像与频道提供右键 context menu，按角色提供域/频道管理、复制、加入/离开与退出域等操作，复用 Rune 菜单与对话框组件。
 - 提供设置页：修改昵称、调节麦克风噪声门限与查看电平、手动检查更新、重置本机身份。
 - 支持按 `user_id` 的本地成员音量（0%–200%，跨频道/重启保留）与整体输出音量（0%–100%）。
 - SQLite 持久化采用 SQLx + 纯 SQL 迁移，启动自动迁移、失败快速退出。
@@ -25,7 +26,7 @@
 **Non-Goals:**
 
 - 不实现邮箱验证码、邮件发送、邮箱输入 UI、账号密码注册登录；不创建未来验证码表或占位接口。
-- 不实现自定义角色、频道级权限覆盖、踢人/禁言/成员列表、退域、转让域主、删除域、文字频道、好友、频道拖拽排序。
+- 不实现自定义角色、频道级权限覆盖、踢人/禁言/成员列表、转让域主、文字频道、好友、频道拖拽排序。
 - 不自建在线状态表、WebSocket 控制面、房间生命周期管理或连接质量测量；分别复用 LiveKit RoomService / `ConnectionQuality` / 房间生命周期。
 - 不把成员音量设置同步到服务端；不跨设备同步本机偏好。
 - 不支持旧版客户端；不做 HTTP→HTTPS 升级（仍未备案/无域名）。
@@ -143,11 +144,17 @@ GET    /domains                        -> {domains:[{domain_id,name,role,is_owne
 POST   /domains             {name}     -> {domain_id,name,role,is_owner,invite_code}
 POST   /domains/join        {invite_code} -> {domain_id,name,role,is_owner}
 GET    /domains/{id}                   -> 域详情（owner 含 invite_code；channels 含 participants）
+PATCH  /domains/{id}        {name}     -> {domain_id,name,role,is_owner,invite_code?}
+POST   /domains/{id}/invite/rotate     -> {invite_code}
+DELETE /domains/{id}                   -> {ok:true}
+POST   /domains/{id}/leave             -> {ok:true}
 POST   /domains/{id}/channels {name}   -> 频道信息
 PATCH  /channels/{id}       {name}     -> 频道信息
 DELETE /channels/{id}                  -> {ok:true}
 POST   /token               {channel_id} -> {url,token}
 ```
+
+- 域改名/删除/轮换邀请码仅 `owner`（`ManageDomain`/`ManageInvite`）；`POST /domains/{id}/leave` 仅普通成员可用，域主调用返回 400/409。删除域时先查询该域所有 `channel_id`，事务内删除 `domains` 行（外键级联清理成员与频道），提交后 best-effort 删除对应 LiveKit 房间；成员退出只删除自己的 `domain_members` 行，不影响频道与其他人。
 
 ### 4. 集中式权限模型
 
@@ -159,6 +166,7 @@ enum Permission {
     JoinVoice,
     ManageChannels,
     ManageDomain,
+    ManageInvite,
 }
 
 enum Role { Owner, Member }
@@ -175,10 +183,13 @@ fn require_domain_permission(db, user_id, domain_id, permission) -> Result<Domai
 | `JoinVoice` | 是 | 是 |
 | `ManageChannels` | 否 | 是 |
 | `ManageDomain` | 否 | 是 |
+| `ManageInvite` | 否 | 是 |
+
+退出域是成员自助操作，不授予管理权限，但普通成员必须能对自己的成员关系执行退出；域主退出由业务规则拒绝（域主不能退出自己的域）。
 
 约束：
 
-- HTTP handler、`/token`、域详情、频道管理都只能通过权限函数授权，禁止在 handler 中直接比较 owner/role。
+- HTTP handler、`/token`、域详情、频道管理、右键菜单对应服务端操作都只能通过权限函数授权，禁止在 handler 中直接比较 owner/role；客户端菜单只按角色裁剪显示项，不作为安全边界。
 - `/token` 是进入语音的唯一授权入口：先按 `channel_id` 找到频道及其 `domain_id`（不存在返回 404），再检查 `JoinVoice`（非成员 403），通过后只按 `channel_id` 签发 LiveKit 房间令牌。
 - 后续扩展自定义角色时新增 `domain_roles` / 成员多角色表，扩展 `permissions_for` 与查询实现；频道级权限覆盖新增 `channel_permission_overrides` 表，在 `require_domain_permission` 增加 channel 维度；`/token` 代码路径无需改结构。
 - 踢人/静音等成员管理未来直接调用 LiveKit RoomService 原生接口，不在服务端维护第二份在线状态。
@@ -189,6 +200,7 @@ fn require_domain_permission(db, user_id, domain_id, permission) -> Result<Domai
 - 邀请码：固定每域一个，域主在域详情中可见；普通成员详情不返回该字段；加入接口对已是成员的用户幂等返回成功，不新增行。首版不做重置邀请码。
 - 加入：`POST /domains/join { invite_code }` 查找域，使用 `INSERT OR IGNORE` 写入 member 关系后返回域摘要；无效邀请码返回 400/404 通用文案，防止枚举。
 - 频道：创建/改名/删除均先通过 `require_domain_permission(..., ManageChannels)`；创建时在同一事务里计算 `MAX(position)+1` 并插入；唯一约束冲突映射为 409；改名只更新 `name`、保持 `channel_id`；删除先删数据库行，再 best-effort 调用 LiveKit `RoomClient::delete_room(channel_id)` 断开在线成员，LiveKit 失败不影响删除结果。
+- 域资料/邀请码/删除：`PATCH /domains/{id} {name}` 校验 1–32 字符、`ManageDomain`，更新 `name`/`updated_at`；`POST /domains/{id}/invite/rotate` 需要 `ManageInvite`，生成新唯一邀请码并覆盖旧值；`DELETE /domains/{id}` 需要 `ManageDomain`，事务内删除域（级联删除成员和频道），提交后 best-effort 删除该域所有活跃 LiveKit 房间。`POST /domains/{id}/leave` 要求当前用户是成员且角色不是 owner，删除自己的成员行；域主调用返回 400/409。
 - 不存在/不可见资源统一返回 404，无权限返回 403。
 
 ### 6. LiveKit 复用、在线成员与连接质量
@@ -211,6 +223,16 @@ Page::Settings        设置页（昵称、麦克风门限、检查更新、重�
 ```
 
 不再存在独立房间页；`in_voice` 由 `UiState` 中活动会话与快照派生。`UiState::default()` 构造“无身份、空主页、未加入语音”状态，保证 `--snap`/单测不读取真实系统凭据与本地偏好；真实应用在 `main.rs` 的 `init` 中注入存储并加载身份与音量偏好。
+
+#### 7.0 文案与 UI/UX 原则
+
+- 所有页面保持简洁：禁止说明性段落、副标题教程、操作步骤、功能解释、操作提示语（如“双击频道加入”“请先离开语音频道再更新”）或手册式文案；只显示必要标签、当前值、简短状态词、简短错误与按钮/菜单动作文字。
+- 交互通过 UI/UX 状态表达：选中/活动高亮、悬浮/按下态、禁用态、加载态、颜色与图标变化、图标按钮、右键菜单、确认弹层；图标按钮提供无障碍标签或悬浮提示（tooltip），但不常驻页面显示解释句。
+- 身份设置页只保留产品名、昵称 `TextInput` 与创建按钮；校验错误只在字段下显示简短文本（如“昵称不能为空”），无副标题或介绍段落。
+- 主页面空域/空频道只用操作按钮或空白/占位表达，不写引导段落；空频道不显示说明句；状态只使用短词（`加入中…`、`未连接`、`重连中`、`优秀/良好/较差/中断`、`已复制`、`语音中`）；警告只显示短标签（`降噪不可用`、`麦克风不可用`、`输出设备不可用`、`重连中`）。
+- 设置页区域只使用短标签（`身份`、`昵称`、`麦克风`、`噪声门限`、`更新`、`当前版本`）；不显示解释段落。语音中检查更新按钮禁用并显示简短状态 `语音中`（可带 tooltip），不显示长句提示。
+- 破坏性确认弹层只包含简短标题与操作按钮（如“删除频道？”+ `取消`/`删除`；“重置本机身份？”+ `取消`/`重置`），不写说明段落；复制/保存反馈使用短暂 toast/状态词（`已复制`/`已保存`）。
+- UI 自动化测试断言关键标签、图标按钮的 accessibility label、菜单项、禁用/高亮/加载状态与简短错误，不依赖说明性文案；场景快照保持简洁。
 
 #### 7.1 双栏主页面（420×640）
 
@@ -239,6 +261,7 @@ Page::Settings        设置页（昵称、麦克风门限、检查更新、重�
 - **进入/切换语音**：仅双击频道触发加入，使用 Rune `El::on_double_press`；单击仅选中/不加入。加入成功后停留在本页面；加入中禁用重复双击并显示“加入中…”状态。已在一个频道时双击另一个频道，先离开当前频道释放音频资源，再进入目标频道；双击当前频道为 no-op。失败留在主页面提示原因；401 清除本机身份进入身份设置页。
 - **轮询**：停留在主页面期间每 3 秒调用一次域详情刷新所有频道成员（包括已加入语音时刷新其他频道）；已加入频道的成员/静音/说话状态叠加实时 LiveKit 快照。离开主页面（进入设置页/身份设置页）或关闭应用时停止轮询；返回主页面立即刷新一次。
 - **警告与错误**：降噪不可用、麦克风不可用、输出设备不可用、重连中等警告在右侧提示区显示，可多条共存且去重；离开/最终断开原因也在该区域显示。
+- **右键菜单**：左栏域头像与右侧频道行支持右键 context menu，详见 7.3；左键单击域头像仍只切换域，双击/菜单加入频道。
 - **底部高控制栏**：固定在右侧底部，始终显示：
   - 当前用户昵称；
   - 连接质量：未加入显示“未连接”；已加入显示 LiveKit 映射的“优秀/良好/较差/中断”；重连中显示“重连中”；
@@ -283,10 +306,31 @@ Page::Settings        设置页（昵称、麦克风门限、检查更新、重�
    - 显示本机实时电平表（未加入语音为 0）与噪声门限滑块（-60..-20 dBFS、步长 1、默认 -40、当前值显示）；复用现有 `UiState.threshold` 与 `apply_threshold`（会话中直接写原子量，下一帧生效）；不跨应用重启保留。
 3. **检查更新**
    - 显示当前 `CLIENT_VERSION` 与手动检查/一键更新按钮和状态；复用现有 `UpdateStatus`/`start_update`/更新流程，复用 `rune-update`；不自动检查。
-   - 允许触发条件：位于设置页且无活动语音会话、未加入中、未关闭中、未在更新；在语音中按钮禁用并显示“请先离开语音频道再更新”；失败显示可读原因可重试；更新完成后按既有逻辑重启应用。
+   - 允许触发条件：位于设置页且无活动语音会话、未加入中、未关闭中、未在更新；在语音中按钮禁用并仅显示简短状态“语音中”（可带 tooltip）；失败显示简短原因可重试；更新完成后按既有逻辑重启应用。
    - 旧加入页底部的版本/更新区块移除，统一放到设置页。
 
-#### 7.3 客户端场景与测试
+#### 7.3 域与频道右键 context menu
+
+- 使用 Rune 的 `El::on_secondary_press` 捕获右键位置，配合 `rune_kit::context_menu(key, trigger, point)` / `Menu` overlay 在当前指针位置弹出菜单；同一时间只保留一个菜单，选择菜单项、点击菜单外区域、按 Escape 或窗口失焦时关闭。菜单项使用 `Menu`/`PopupMenu` 现有组件，图标与文案均可无障碍访问。
+- 菜单项按角色与当前状态生成（客户端只按服务端返回的 `role`/`is_owner` 裁剪显示，服务端仍强制权限校验）：
+
+| 对象 | 普通成员 | 域主 |
+|---|---|---|
+| 域头像 | 复制域名、退出域 | 新建频道、重命名域、复制邀请码、重置邀请码、删除域 |
+| 频道行 | 加入频道（非当前）或离开频道（当前）、复制频道名称 | 同左，另加 重命名频道、删除频道 |
+
+- 复制操作走客户端 `Clipboard` trait：Windows 实现调用系统剪贴板 API（`OpenClipboard`/`EmptyClipboard`/`SetClipboardData`/`CloseClipboard`，复用 `windows-sys` 依赖），测试用内存假实现；复制成功后 `UiState` 显示短暂“已复制”反馈（约 2 秒），不发起服务端请求。邀请码只有域主菜单含复制项；普通成员没有邀请码数据。
+- 改名与新建频道通过弹层/内联输入收集名称并复用同一 1–32 字符校验；删除域、删除频道、退出域、重置邀请码必须经过二次确认弹层（复用 rune-kit dialog/确认态），弹层只有简短标题与取消/确认按钮，不写说明段落；取消无副作用、确认期间禁用重复提交；请求失败显示简短错误并保留原状态。
+- 成功后更新本地状态并刷新：
+  - 重命名域：更新当前域名称、左栏头像文字为 `new_name` 首字符大写、域列表缓存；
+  - 重命名频道：更新频道行与活动频道标题，`channel_id` 不变；
+  - 创建/删除频道：刷新频道列表；删除当前所在频道时先/同时离开语音会话、释放音频并将底部控制栏恢复未连接；
+  - 重置邀请码：用服务端返回的新邀请码替换本地域详情中的邀请码，旧码立即失效；
+  - 退出域 / 删除当前域：若语音会话属于该域，先离开语音，再移除该域并自动选中剩余域或空状态；成员退出域与域主删除域分别调用 `POST /domains/{id}/leave` 与 `DELETE /domains/{id}`；
+  - 任何操作收到 401：清除本机凭证、关闭菜单并进入身份设置页；403/400/500 在右侧提示区显示可读错误。
+- 新增服务端接口按第 3/4/5 节实现，客户端菜单不引入额外服务端通知或轮询机制，操作后立即刷新域详情。
+
+#### 7.4 客户端场景与测试
 
 - 移除 `join-*` 与 `room-*` 场景，新增：
   - `identity-setup`
@@ -299,7 +343,7 @@ Page::Settings        设置页（昵称、麦克风门限、检查更新、重�
   - `home-denoise-warn`
   - `home-reconnecting`
   - `settings-default`
-- UI 测试覆盖双栏布局、域首字母头像、双击加入、底部控制栏各状态与禁用态、频道高亮、成员列表/音量控件、设置页昵称/门限/更新/重置、401 路径；`SCENES` 与 `ui/mod.rs` 测试同步更新。
+- UI 测试覆盖双栏布局、域首字母头像、双击加入、右键 context menu 按角色显示与关闭/确认/复制/操作更新、底部控制栏各状态与禁用态、频道高亮、成员列表/音量控件、设置页昵称/门限/更新/重置、401 路径；`SCENES` 与 `ui/mod.rs` 测试同步更新。
 
 ### 8. 客户端凭证、本地偏好与音频控制
 

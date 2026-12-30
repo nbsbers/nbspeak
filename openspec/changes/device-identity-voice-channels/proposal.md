@@ -8,8 +8,10 @@
 
 - 新增设备身份：首次使用设置昵称，服务端创建稳定 `user_id` 并签发设备凭证；之后客户端保存凭证，加入频道时以 Bearer 凭证鉴权，昵称由服务端用户资料提供。
 - **BREAKING**：`POST /token` 改为必须携带 `Authorization: Bearer <token>` 且请求体只接 `{ "channel_id": "..." }`，不再兼容旧版 `{ "room", "nickname" }` 匿名请求。
-- 新增域（类似 Discord 服务器）与语音频道体系：用户可创建域、通过邀请码加入域、在已加入的域中查看频道并进入语音；域主可创建、改名、删除语音频道。
-- 引入集中式权限判断层，当前只有 `owner` / `member` 两类角色，权限按 `ViewDomain`、`JoinVoice`、`ManageChannels`、`ManageDomain` 校验，为后续自定义角色和频道级权限留出扩展点。
+- 新增域（类似 Discord 服务器）与语音频道体系：用户可创建域、通过邀请码加入域、在已加入的域中查看频道并进入语音；域主可重命名/删除域、创建/重置邀请码、创建/改名/删除语音频道；普通成员可退出域；复制操作写入系统剪贴板。
+- 域头像与频道提供右键 context menu：根据当前用户角色展示可用操作（域主管理项、成员操作项）；删除、退出、重置邀请码等需二次确认，权限仍由服务端强制校验。
+- 客户端界面保持简洁：不显示说明性段落、副标题教程或操作手册式文案，只保留必要标签、当前值、简短状态/错误与操作控件，通过高亮、禁用、图标、菜单和确认弹层等 UI/UX 约定表达交互。
+- 引入集中式权限判断层，当前只有 `owner` / `member` 两类角色，权限按 `ViewDomain`、`JoinVoice`、`ManageChannels`、`ManageDomain`、`ManageInvite` 校验，为后续自定义角色和频道级权限留出扩展点。
 - 客户端主页面改为双栏常驻页面：左侧窄栏显示一列域头像（域首字母大写），右侧展示当前域全部语音频道及所有频道内成员；双击频道即加入语音且停留在当前主页面，不跳转新页面。
 - 主页面右侧底部提供高控制栏：显示自己的昵称、基于 LiveKit 的连接质量，以及带图标的整体音量滑块（喇叭）、本机静音键（麦克风）和离开按钮（退出图标）。
 - 新增设置页：可修改昵称、调节麦克风噪声门限并查看本机电平、手动检查更新、重置本机身份；打开设置页不中断当前语音会话，返回主页面保留当前域和频道状态。
@@ -23,8 +25,9 @@
 ### New Capabilities
 
 - `identity/device-identity`: 设备身份的创建、保存、查询、修改昵称、撤销与鉴权，以及稳定 `user_id` 和可扩展凭证模型。
-- `voice/domain-channels`: 域、邀请码成员关系、语音频道管理、集中式权限校验和基于 LiveKit 的频道在线成员展示；包含客户端双栏域/频道主页。
+- `voice/domain-channels`: 域、邀请码成员关系、域/频道管理、退出域、集中式权限校验和基于 LiveKit 的频道在线成员展示；包含客户端双栏主页与域/频道右键 context menu。
 - `client/settings`: 设置页的进入与返回、昵称修改、麦克风门限与电平、手动检查更新、本机身份重置。
+- `client/ui`: 客户端各页面的简洁界面与 UI/UX 表达约定，禁止说明性/手册式文案。
 
 ### Modified Capabilities
 
@@ -38,4 +41,4 @@
 - 服务端：`crates/nbspeak-server` 新增 SQLx/SQLite、迁移文件、身份/权限/域/频道模块与 HTTP 路由；`config.rs` 增加 `DATA_DIR`；启动时执行数据库迁移。
 - 客户端：`crates/nbspeak-client` 调整 `ui` 为身份设置页 + 双栏主页面 + 设置页（移除独立房间页），调整 `session/token_client.rs`、`session/runner.rs`、`session/snapshot.rs`、播放混音器与 `playback_link.rs`（成员/整体增益、连接质量）、新增本机凭证/设置存储模块，并更新 UI 场景与测试。
 - 部署：`deploy/nbspeak-server.container` 增加可写数据卷；阿里云主机需同步四元组配置并创建数据目录。
-- 规格与测试：新增 `identity/device-identity`、`voice/domain-channels`、`client/settings` 规格，更新 `voice/token-issuance`、`voice/room-session`、`voice/playback-mixing`、`voice/mic-transmission`；旧版客户端将无法再调用 `/token`。
+- 规格与测试：新增 `identity/device-identity`、`voice/domain-channels`、`client/settings`、`client/ui` 规格，更新 `voice/token-issuance`、`voice/room-session`、`voice/playback-mixing`、`voice/mic-transmission`；旧版客户端将无法再调用 `/token`。
