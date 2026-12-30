@@ -83,6 +83,7 @@ pub fn on_close_request(s: &mut UiState, _tx: &mut Tx) -> CloseResponse {
 
 /// `on_close`：窗口真正关闭时回收会话线程（若仍在）。
 pub fn on_close(s: &mut UiState, _tx: &mut Tx) {
+    s.stop_mic_test();
     if let Some(mut session) = s.session.take() {
         let _ = session.leave();
         let _ = session.wait_joined(Duration::from_millis(500));

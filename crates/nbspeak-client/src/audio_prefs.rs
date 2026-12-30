@@ -1,4 +1,4 @@
-//! 客户端本地音量偏好：`%LOCALAPPDATA%\nbspeak\audio_prefs.json`，按 user_id 保存 0..=200。
+//! 客户端本地音频偏好：`%LOCALAPPDATA%\nbspeak\audio_prefs.json`，含 user_id 音量 0..=200。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,11 @@ pub const MEMBER_VOLUME_MIN: u8 = 0;
 pub const MEMBER_VOLUME_MAX: u8 = 200;
 pub const MEMBER_VOLUME_STEP: u8 = 10;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_denoise_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioPrefs {
     #[serde(default)]
     pub member_volumes: BTreeMap<String, u8>,
@@ -18,6 +22,19 @@ pub struct AudioPrefs {
     pub input_device: Option<String>,
     #[serde(default)]
     pub output_device: Option<String>,
+    #[serde(default = "default_denoise_enabled")]
+    pub denoise_enabled: bool,
+}
+
+impl Default for AudioPrefs {
+    fn default() -> Self {
+        AudioPrefs {
+            member_volumes: BTreeMap::new(),
+            input_device: None,
+            output_device: None,
+            denoise_enabled: true,
+        }
+    }
 }
 
 impl AudioPrefs {
@@ -25,7 +42,7 @@ impl AudioPrefs {
         root.join("audio_prefs.json")
     }
 
-    /// 缺失/损坏一律回退默认（空表 = 全部 100）。
+    /// 缺失/损坏一律回退默认；版本升级新增字段用 serde 默认值补齐。
     pub fn load(root: &Path) -> AudioPrefs {
         let path = Self::path_in(root);
         let Ok(bytes) = std::fs::read(&path) else {
@@ -93,6 +110,7 @@ mod tests {
         let root = temp_root("corrupt");
         let prefs = AudioPrefs::load(&root);
         assert_eq!(prefs.volume_for("u1"), 100);
+        assert!(prefs.denoise_enabled);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(AudioPrefs::path_in(&root), b"not json").unwrap();
         let prefs = AudioPrefs::load(&root);
@@ -138,6 +156,33 @@ mod tests {
     fn clamped_above_range() {
         let mut prefs = AudioPrefs::default();
         assert_eq!(prefs.set_volume("u1", 255), 200);
+    }
+
+    #[test]
+    fn denoise_switch_persists_and_old_files_default_enabled() {
+        let root = temp_root("processing");
+        let mut prefs = AudioPrefs::default();
+        assert!(prefs.denoise_enabled);
+        prefs.denoise_enabled = false;
+        prefs.save(&root).unwrap();
+        let loaded = AudioPrefs::load(&root);
+        assert!(!loaded.denoise_enabled);
+
+        std::fs::write(
+            AudioPrefs::path_in(&root),
+            br#"{"member_volumes":{"u1":50},"input_device":null,"output_device":null,"mic_chain":[{"node":"denoise","enabled":false}],"denoise_model":"hybrid48","denoise_backend":"tflite"}"#,
+        )
+        .unwrap();
+        let loaded = AudioPrefs::load(&root);
+        assert!(loaded.denoise_enabled);
+        assert_eq!(loaded.volume_for("u1"), 50);
+        let mut sanitized = loaded;
+        sanitized.denoise_enabled = false;
+        sanitized.save(&root).unwrap();
+        let reloaded = std::fs::read_to_string(AudioPrefs::path_in(&root)).unwrap();
+        assert!(!reloaded.contains("hybrid48"));
+        assert!(!reloaded.contains("mic_chain"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

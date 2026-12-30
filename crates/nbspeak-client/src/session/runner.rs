@@ -24,8 +24,10 @@ use livekit::prelude::{
 use livekit::DisconnectReason;
 use tokio::sync::mpsc as tokio_mpsc;
 
+use crate::audio::chain::{ChainNode, default_chain};
 use crate::audio::playback::{MIX_BUFFER_SAMPLES, Mixer, OutputPlayer};
-use crate::session::mic_link::MicSession;
+use crate::audio::sfx::SoundEffect;
+use crate::session::mic_link::{MicProcessingOptions, MicSession};
 use crate::session::notices::WARN_OUTPUT_UNAVAILABLE;
 use crate::session::playback_link::PlaybackLink;
 use crate::session::snapshot::{
@@ -35,7 +37,7 @@ use crate::session::snapshot::{
 use crate::session::token_client;
 
 /// 默认声音门限（dBFS）。
-pub const DEFAULT_THRESHOLD_DB: i32 = -40;
+pub const DEFAULT_THRESHOLD_DB: i32 = -45;
 /// 电平表初始值（dBFS，表示静音/无输入）。
 pub const INITIAL_METER_DB: f32 = DEFAULT_METER_DB;
 /// 会话线程名。
@@ -75,6 +77,8 @@ pub struct SessionOptions {
     pub member_volumes: BTreeMap<String, u8>,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
+    /// 麦克风处理链顺序与启用状态。
+    pub mic_chain: Vec<ChainNode>,
 }
 
 impl SessionOptions {
@@ -92,6 +96,7 @@ impl SessionOptions {
             member_volumes: BTreeMap::new(),
             input_device: None,
             output_device: None,
+            mic_chain: default_chain(),
         }
     }
 }
@@ -165,6 +170,7 @@ impl SessionHandle {
             initial_member_volumes: options.member_volumes,
             input_device: options.input_device,
             output_device: options.output_device,
+            mic_chain: options.mic_chain,
             commands: command_rx,
             events: event_tx,
             muted: Arc::clone(&muted),
@@ -324,6 +330,7 @@ struct SessionParams {
     initial_member_volumes: BTreeMap<String, u8>,
     input_device: Option<String>,
     output_device: Option<String>,
+    mic_chain: Vec<ChainNode>,
     commands: tokio_mpsc::UnboundedReceiver<SessionCommand>,
     events: std_mpsc::Sender<SessionEvent>,
     muted: Arc<AtomicBool>,
@@ -366,6 +373,7 @@ async fn run_session(params: SessionParams) {
         initial_member_volumes,
         input_device,
         output_device,
+        mic_chain,
         mut commands,
         events,
         muted,
@@ -468,7 +476,10 @@ async fn run_session(params: SessionParams) {
     };
 
     // 3. 音频链路：输出设备/麦克风失败只记警告，不阻断加入。
-    let mut playback = match OutputPlayer::open(Arc::clone(&mixer), output_device.as_deref()) {
+    let mut playback = match OutputPlayer::open(
+        Arc::clone(&mixer),
+        output_device.as_deref(),
+    ) {
         Ok(player) => PlaybackLink::new(Arc::clone(&mixer), Some(player)),
         Err(err) => {
             let _ = events.send(SessionEvent::Warning(format!(
@@ -482,12 +493,15 @@ async fn run_session(params: SessionParams) {
         playback.set_member_volume(user_id, *volume);
     }
     playback.reconcile_from_room(&room);
+    playback.play_sfx(SoundEffect::Join);
+    let mic_processing = MicProcessingOptions { chain: mic_chain };
     let mut mic_session = match MicSession::start(
         &room,
         Arc::clone(&muted),
         threshold_db,
         Arc::clone(&meter_db),
         input_device.as_deref(),
+        mic_processing,
         events.clone(),
     )
     .await
@@ -565,10 +579,18 @@ async fn run_session(params: SessionParams) {
             }
             command = commands.recv() => match command {
                 Some(SessionCommand::SetMuted(value)) => {
+                    let was_muted = state.local_muted();
                     if let Some(mic) = &mic_session {
                         mic.set_muted(value);
                     } else {
                         muted.store(value, Ordering::SeqCst);
+                    }
+                    if was_muted != value {
+                        playback.play_sfx(if value {
+                            SoundEffect::Mute
+                        } else {
+                            SoundEffect::Unmute
+                        });
                     }
                     let snapshot = state.apply(SessionInput::SetMuted(value));
                     if events.send(SessionEvent::Snapshot(snapshot)).is_err() {
@@ -593,7 +615,17 @@ async fn run_session(params: SessionParams) {
                         break;
                     }
                 }
-                Some(SessionCommand::Leave) | None => {
+                Some(SessionCommand::Leave) => {
+                    // 先播放退出音效并等待输出完成，再关闭音频设备与会话。
+                    let wait = SoundEffect::Leave.duration() + Duration::from_millis(30);
+                    playback.play_sfx(SoundEffect::Leave);
+                    if playback.has_output() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    end_reason = Some(EndReason::Left);
+                    break;
+                }
+                None => {
                     end_reason = Some(EndReason::Left);
                     break;
                 }
@@ -661,6 +693,7 @@ fn handle_live_event(
             let identity = participant.identity().as_str().to_string();
             let name = participant.name();
             let remote_muted = remote_mic_muted(&participant);
+            playback.play_sfx(SoundEffect::Join);
             LiveAction::Snapshot(state.apply(SessionInput::ParticipantConnected {
                 identity,
                 name,
@@ -669,6 +702,7 @@ fn handle_live_event(
         }
         LiveRoomEvent::ParticipantDisconnected(participant) => {
             let identity = participant.identity().as_str().to_string();
+            playback.play_sfx(SoundEffect::Leave);
             playback.on_participant_left(&identity);
             LiveAction::Snapshot(state.apply(SessionInput::ParticipantDisconnected { identity }))
         }
@@ -688,6 +722,8 @@ fn handle_live_event(
             let identity = participant.identity().as_str().to_string();
             if matches!(&participant, Participant::Local(_)) {
                 muted.store(true, Ordering::SeqCst);
+            } else {
+                playback.play_sfx(SoundEffect::Mute);
             }
             LiveAction::Snapshot(state.apply(SessionInput::TrackMuted { identity }))
         }
@@ -701,6 +737,8 @@ fn handle_live_event(
             let identity = participant.identity().as_str().to_string();
             if matches!(&participant, Participant::Local(_)) {
                 muted.store(false, Ordering::SeqCst);
+            } else {
+                playback.play_sfx(SoundEffect::Unmute);
             }
             LiveAction::Snapshot(state.apply(SessionInput::TrackUnmuted { identity }))
         }
@@ -1012,6 +1050,14 @@ impl SessionState {
         self.room.connection()
     }
 
+    fn local_muted(&self) -> bool {
+        self.snapshot()
+            .members
+            .iter()
+            .find(|member| member.is_local)
+            .is_some_and(|member| member.muted)
+    }
+
     /// 合并最新电平；发生变化时返回新快照，未变化返回 None（避免高频冗余推送）。
     fn set_meter_db(&mut self, meter_db: f32) -> Option<RoomSnapshot> {
         if self.room.meter_db().to_bits() == meter_db.to_bits() {
@@ -1260,7 +1306,7 @@ mod tests {
     fn handle_atomics_have_defaults_and_can_be_updated() {
         let mut handle = SessionHandle::spawn(opts("http://127.0.0.1:1", "测试房间"));
         assert!(!handle.is_muted());
-        assert_eq!(handle.threshold_db(), -40, "门限默认 -40 dBFS");
+        assert_eq!(handle.threshold_db(), -45, "门限默认 -45 dBFS");
         assert_eq!(handle.meter_db().to_bits(), (-120.0f32).to_bits());
 
         handle.set_threshold_db(-30);

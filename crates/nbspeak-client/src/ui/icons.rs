@@ -63,6 +63,7 @@ pub static BACK: Icon = Icon {
     body: r#"<path d="m15 18-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+
 /// 已静音成员使用的斜杠麦克风图标（Lucide mic-off）。
 pub fn muted_member_icon(k: &Kit, key: &str) -> El {
     rune::icon(&MIC_OFF, 14.0)
@@ -250,8 +251,11 @@ pub fn level_bar(level: f32, muted: bool, joined: bool, k: &Kit, key: &str) -> E
         )
 }
 
-/// 当前底栏/设置页电平（静音或未加入为 0）。
+/// 当前底栏/设置页电平（静音或未加入为 0；设置页测音时显示测音电平）。
 pub fn display_level(s: &UiState) -> f32 {
+    if s.mic_test_active {
+        return s.mic_test_level;
+    }
     if s.local_muted || !s.is_joined() {
         0.0
     } else {

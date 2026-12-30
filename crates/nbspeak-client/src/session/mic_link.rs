@@ -14,9 +14,24 @@ use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::prelude::AudioFrame;
 
 use crate::audio::capture::{self, CaptureHandle, CAPTURE_CHANNEL_CAPACITY};
+use crate::audio::chain::{ChainNode, default_chain};
 use crate::audio::mic::{self, MicWorker, FRAME_QUEUE_CAPACITY};
 use crate::session::notices::{WARN_DENOISE_UNAVAILABLE, WARN_MIC_UNAVAILABLE};
 use crate::session::runner::SessionEvent;
+
+/// 会话麦克风附加处理选项（来自本地音频偏好）。
+#[derive(Clone)]
+pub struct MicProcessingOptions {
+    pub chain: Vec<ChainNode>,
+}
+
+impl Default for MicProcessingOptions {
+    fn default() -> Self {
+        MicProcessingOptions {
+            chain: default_chain(),
+        }
+    }
+}
 
 /// 帧发送端：真实实现送入 LiveKit NativeAudioSource；测试用桩记录或注入失败。
 pub trait MicOutput: Send + Sync + 'static {
@@ -93,6 +108,7 @@ impl MicSession {
         threshold_db: Arc<AtomicI32>,
         meter_db: Arc<AtomicU32>,
         input_device: Option<&str>,
+        processing: MicProcessingOptions,
         events: std_mpsc::Sender<SessionEvent>,
     ) -> Result<MicSession, String> {
         // 采集失败则完全不发布轨道
@@ -101,7 +117,8 @@ impl MicSession {
             .map_err(|err| format!("{WARN_MIC_UNAVAILABLE}（{err}）"))?;
         let sample_rate = capture.sample_rate();
 
-        // 关闭 SDK 自带 AEC/NS/AGC；48 kHz 单声道；200ms 缓冲
+        // SDK 自带 APM 选项全部关闭，声音处理由采集线程的处理链显式完成。
+        // 48 kHz 单声道；200ms 缓冲
         let source = NativeAudioSource::new(
             AudioSourceOptions {
                 echo_cancellation: false,
@@ -137,6 +154,7 @@ impl MicSession {
             sample_rate,
             threshold_db,
             meter_db,
+            processing,
             events,
         );
         if initially_muted {
@@ -154,6 +172,7 @@ impl MicSession {
         sample_rate: u32,
         threshold_db: Arc<AtomicI32>,
         meter_db: Arc<AtomicU32>,
+        processing: MicProcessingOptions,
         events: std_mpsc::Sender<SessionEvent>,
     ) -> MicSession {
         let (frame_tx, frame_rx) = tokio::sync::mpsc::channel(FRAME_QUEUE_CAPACITY);
@@ -161,6 +180,7 @@ impl MicSession {
         config.muted = Arc::clone(&muted);
         config.threshold_db = threshold_db;
         config.meter_db = meter_db;
+        config.chain = processing.chain;
         let degraded_events = events.clone();
         config.on_degraded = Some(Box::new(move || {
             let _ = degraded_events.send(SessionEvent::Warning(WARN_DENOISE_UNAVAILABLE.to_string()));
@@ -283,6 +303,7 @@ mod tests {
             48_000,
             Arc::clone(&threshold),
             Arc::clone(&meter),
+            MicProcessingOptions::default(),
             event_tx,
         );
         TestSession {

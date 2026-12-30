@@ -11,8 +11,8 @@
 //!
 //! 采集处理线程：
 //! `设备块 → 重采样 → 48k 输入积压（200ms 上限）→ 每 20ms 节拍取 960 采样
-//! → GigaEdge 管线（768 倍数喂入 / 输出 FIFO 80ms / 降级直通）→ 门限 → i16
-//! AudioFrame → 容量 10 的 tokio 有界通道`。
+//! → 可配置顺序的声音处理链（噪声门限 / 音量归一化 / GigaEdge 降噪）
+//! → i16 AudioFrame → 容量 10 的 tokio 有界通道`。
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -24,78 +24,68 @@ use std::time::{Duration, Instant};
 use livekit::webrtc::prelude::AudioFrame;
 use tokio::sync::mpsc::error::TrySendError;
 
+use super::chain::{ChainNode, ProcessingNode, default_chain, normalize_chain};
+use super::normalizer::VolumeNormalizer;
 use super::resample::Resampler;
 use crate::gigaedge::{GigaEdge, GigaEdgeError};
 
 /// 20ms @ 48 kHz 帧长。
 pub const FRAME_SAMPLES: usize = 960;
 
-/// 300ms 保持对应的后续帧数（每帧 20ms）。
-pub const HOLD_FRAMES: u32 = 15;
-
 /// 全零帧的 dBFS 表示。
 pub const SILENCE_DBFS: f32 = -120.0;
 
-/// 门限状态机的判定结果。放行时调用方必须逐采样原样发送降噪后帧；
-/// 静音时调用方发送全零帧。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GateDecision {
-    /// 放行当前帧（保持原采样）。
-    Pass,
-    /// 发布全零静音帧。
-    Silence,
-}
+/// 门限包络释放系数（约 10ms 时间常数 @ 48 kHz）。
+const GATE_ENVELOPE_RELEASE: f32 = 0.998;
 
-/// 门限状态机。由采集处理线程独占。
+/// 连续噪声门限：逐采样跟踪包络，门限以下按平方向下扩展衰减，门限以上原样放行。
+/// 不做整帧判定，也不保留 300ms 硬保持，帧内低于门限的部分会被持续压低。
 #[derive(Debug)]
-pub struct GateStateMachine {
-    /// 剩余保持帧数（0 = 门限关闭）。
-    hold_remaining: u32,
+pub struct NoiseGate {
+    envelope: f32,
 }
 
-impl GateStateMachine {
-    pub fn new() -> GateStateMachine {
-        GateStateMachine { hold_remaining: 0 }
+impl NoiseGate {
+    pub fn new() -> NoiseGate {
+        NoiseGate { envelope: 0.0 }
     }
 
-    /// 对一帧做出判定。`threshold_db` 为当前门限（dBFS，如 -40.0）。
-    ///
-    /// 放行帧的内容由调用方取（降噪后的原帧），状态机不改变采样。
-    pub fn step(&mut self, frame: &[f32], threshold_db: f32) -> GateDecision {
-        self.decide(rms_dbfs(frame), threshold_db)
+    /// 重置包络状态（本机静音时调用）。
+    pub fn reset(&mut self) {
+        self.envelope = 0.0;
     }
 
-    /// 纯判定（便于精确测试边界语义）：`level_dbfs >= threshold_db` 立即放行
-    /// 并重置保持计数；低于门限且保持期内放行并消耗保持计数；否则静音。
-    pub fn decide(&mut self, level_dbfs: f32, threshold_db: f32) -> GateDecision {
-        if level_dbfs >= threshold_db {
-            self.hold_remaining = HOLD_FRAMES;
-            GateDecision::Pass
-        } else if self.hold_remaining > 0 {
-            self.hold_remaining -= 1;
-            GateDecision::Pass
-        } else {
-            GateDecision::Silence
+    /// 逐采样处理一帧；`threshold_db` 为 RMS 门限（dBFS）。
+    pub fn process_frame(&mut self, frame: &mut [f32], threshold_db: f32) {
+        let threshold_rms = 10.0f32.powf(threshold_db / 20.0);
+        // 包络跟踪峰值，因此把 RMS 门限换算为峰值门限（正弦峰值 = RMS * √2）。
+        let threshold_peak = threshold_rms * std::f32::consts::SQRT_2;
+        if threshold_peak <= 0.0 || !threshold_peak.is_finite() {
+            return;
+        }
+        for sample in frame.iter_mut() {
+            if !sample.is_finite() {
+                *sample = 0.0;
+                continue;
+            }
+            let abs = sample.abs();
+            if abs >= self.envelope {
+                self.envelope = abs;
+            } else {
+                self.envelope *= GATE_ENVELOPE_RELEASE;
+            }
+            let gain = if self.envelope >= threshold_peak {
+                1.0
+            } else {
+                let ratio = self.envelope / threshold_peak;
+                ratio * ratio
+            };
+            *sample *= gain;
         }
     }
-
-    /// 静音：重置为关闭状态（下一拍从零开始重新判定）。
-    pub fn reset(&mut self) {
-        self.hold_remaining = 0;
-    }
-
-    /// 是否处于保持期（测试与调试用）。
-    pub fn is_holding(&self) -> bool {
-        self.hold_remaining > 0
-    }
-
-    /// 剩余保持帧数（测试用）。
-    pub fn hold_remaining(&self) -> u32 {
-        self.hold_remaining
-    }
 }
 
-impl Default for GateStateMachine {
+impl Default for NoiseGate {
     fn default() -> Self {
         Self::new()
     }
@@ -126,8 +116,8 @@ pub const INPUT_BACKLOG_LIMIT_SAMPLES: usize = 9600;
 pub const CAPTURE_CHANNEL_CAPACITY: usize = 8;
 /// 处理线程到发送方的有界异步通道容量（帧数）。
 pub const FRAME_QUEUE_CAPACITY: usize = 10;
-/// 门限默认值（整数 dBFS，对应规格默认 -40 dBFS）。
-pub const DEFAULT_THRESHOLD_DB: i32 = -40;
+/// 门限默认值（整数 dBFS，对应发行版默认 -45 dBFS）。
+pub const DEFAULT_THRESHOLD_DB: i32 = -45;
 /// 20ms 节拍间隔。
 pub const BEAT_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -148,7 +138,7 @@ impl DenoiseBackend for GigaEdge {
 pub struct BeatOutput {
     /// 恰好 [`FRAME_SAMPLES`] 个采样（降噪结果或降级后的原始输入直通）。
     pub frame: Vec<f32>,
-    /// 本拍刚刚进入降级态：调用方必须重置门限保持计数。
+    /// 本拍刚刚进入降级态（供测试与调试）。
     pub just_degraded: bool,
     /// 一次性“降噪不可用”通知标志（仅在首次进入降级态后的第一拍为真）。
     pub degraded_notice: bool,
@@ -199,7 +189,7 @@ impl DenoisePipeline {
         }
     }
 
-    /// 打开默认 `quality48` 模型；初始化失败时返回降级直通管线并排队一次通知。
+    /// 打开固定 `quality48` ONNX 模型；初始化失败时返回降级直通管线并排队一次通知。
     pub fn open_default() -> DenoisePipeline {
         match GigaEdge::open_default(48000) {
             Ok(giga) => DenoisePipeline::from_backend(Box::new(giga)),
@@ -357,16 +347,6 @@ fn f32_frame_to_audio_frame(frame: &[f32]) -> AudioFrame<'static> {
     }
 }
 
-/// 全零静音帧（i16 AudioFrame）。
-fn silence_audio_frame() -> AudioFrame<'static> {
-    AudioFrame {
-        data: vec![0i16; FRAME_SAMPLES].into(),
-        sample_rate: 48_000,
-        num_channels: 1,
-        samples_per_channel: FRAME_SAMPLES as u32,
-    }
-}
-
 /// 把 f32 dBFS 写入电平原子量（`AtomicU32` 存 f32 位模式）。
 pub fn store_meter_db(meter: &AtomicU32, dbfs: f32) {
     meter.store(dbfs.to_bits(), Ordering::Relaxed);
@@ -379,15 +359,17 @@ pub fn load_meter_db(meter: &AtomicU32) -> f32 {
 
 /// 采集处理核心（不依赖真实时间与线程，便于注入合成块测试）。
 ///
-/// 持有流式重采样器、48 kHz 输入积压、降噪管线与门限状态机。由采集处理线程
-/// 独占使用；`process_beat` 每拍调用一次。
+/// 持有流式重采样器、48 kHz 输入积压、可配置顺序的声音处理链节点。
+/// 由采集处理线程独占使用；`process_beat` 每拍调用一次。
 pub struct MicProcessor {
     resampler: Resampler,
     /// 重采样后的 48 kHz 输入积压（上限 200ms，超出丢最旧）。
     input_backlog: VecDeque<f32>,
     resample_scratch: Vec<f32>,
     pipeline: DenoisePipeline,
-    gate: GateStateMachine,
+    gate: NoiseGate,
+    normalizer: VolumeNormalizer,
+    chain: Vec<ChainNode>,
 }
 
 /// 一拍处理结果（供工作线程发送/通知）。
@@ -399,14 +381,25 @@ pub struct BeatResult {
 }
 
 impl MicProcessor {
-    /// 创建处理器；`device_rate` 为采集设备原生采样率。
+    /// 创建处理器（默认链路）；`device_rate` 为采集设备原生采样率。
     pub fn new(device_rate: u32, pipeline: DenoisePipeline) -> MicProcessor {
+        Self::new_with_chain(device_rate, pipeline, default_chain())
+    }
+
+    /// 创建处理器并指定处理链顺序/启用状态。
+    pub fn new_with_chain(
+        device_rate: u32,
+        pipeline: DenoisePipeline,
+        chain: Vec<ChainNode>,
+    ) -> MicProcessor {
         MicProcessor {
             resampler: Resampler::new(device_rate, 48_000),
             input_backlog: VecDeque::new(),
             resample_scratch: Vec::new(),
             pipeline,
-            gate: GateStateMachine::new(),
+            gate: NoiseGate::new(),
+            normalizer: VolumeNormalizer::new(),
+            chain: normalize_chain(chain),
         }
     }
 
@@ -427,11 +420,12 @@ impl MicProcessor {
         }
     }
 
-    /// 处理一拍：取 960 个 48k 输入采样 → 降噪管线 → 门限 → i16 帧。
+    /// 处理一拍：取 960 个 48k 输入采样 → 按配置顺序执行声音处理链 → i16 帧。
     ///
-    /// - 每拍把最终帧的 RMS dBFS 写入 `meter`（含静音拍）。
-    /// - 静音时仍继续重采样、降噪与门限处理，但丢弃输出帧并把门限状态重置为关闭；
-    ///   取消静音后的下一拍立即按当时帧重新判定。
+    /// - 电平表显示门限处理后的电平：门限节点处理后为该处帧 RMS dBFS，
+    ///   门限未启用时为原始帧 RMS dBFS，本地静音时为 [`SILENCE_DBFS`]。
+    /// - 本地静音时仍继续走后续处理保持状态，但丢弃输出帧并重置门限；
+    ///   取消静音后的下一拍立即恢复处理。
     pub fn process_beat(
         &mut self,
         muted: bool,
@@ -443,29 +437,51 @@ impl MicProcessor {
             *slot = self.input_backlog.pop_front().unwrap_or(0.0);
         }
 
-        let beat = self.pipeline.process_beat(&input_frame);
-        if beat.just_degraded {
-            // 降级当拍起重置保持计数，避免残留降噪延迟期间的门限状态。
+        let raw_dbfs = rms_dbfs(&input_frame);
+        let mut meter_db = if muted { SILENCE_DBFS } else { raw_dbfs };
+        let mut frame = input_frame.to_vec();
+        let mut degraded_notice = false;
+
+        if muted {
             self.gate.reset();
         }
 
-        let dbfs = rms_dbfs(&beat.frame);
-        store_meter_db(meter, dbfs);
-        let degraded_notice = beat.degraded_notice;
+        let chain = self.chain.clone();
+        for link in chain.iter().filter(|link| link.enabled) {
+            match link.node {
+                ProcessingNode::NoiseGate => {
+                    if muted {
+                        self.gate.reset();
+                        frame.fill(0.0);
+                        meter_db = SILENCE_DBFS;
+                    } else {
+                        self.gate.process_frame(&mut frame, threshold_db);
+                        meter_db = rms_dbfs(&frame);
+                    }
+                }
+                ProcessingNode::Normalizer => {
+                    self.normalizer.process_frame(&mut frame);
+                }
+                ProcessingNode::Denoise => {
+                    let beat = self.pipeline.process_beat(&frame);
+                    frame = beat.frame;
+                    degraded_notice = beat.degraded_notice;
+                }
+            }
+        }
+        if muted {
+            meter_db = SILENCE_DBFS;
+        }
+        store_meter_db(meter, meter_db);
 
         if muted {
-            // 静音优先：丢弃输出帧（连静音帧也不发），门限重置为关闭。
-            self.gate.reset();
             return BeatResult {
                 frame: None,
                 degraded_notice,
             };
         }
 
-        let frame = match self.gate.step(&beat.frame, threshold_db) {
-            GateDecision::Pass => f32_frame_to_audio_frame(&beat.frame),
-            GateDecision::Silence => silence_audio_frame(),
-        };
+        let frame = f32_frame_to_audio_frame(&frame);
         BeatResult {
             frame: Some(frame),
             degraded_notice,
@@ -477,8 +493,8 @@ impl MicProcessor {
         self.input_backlog.len()
     }
 
-    /// 门限状态机（测试用）。
-    pub fn gate(&self) -> &GateStateMachine {
+    /// 噪声门限（测试用）。
+    pub fn gate(&self) -> &NoiseGate {
         &self.gate
     }
 
@@ -503,12 +519,14 @@ pub struct MicWorkerConfig {
     pub meter_db: Arc<AtomicU32>,
     /// 发往 LiveKit 发送任务的容量 10 有界通道。
     pub frame_tx: tokio::sync::mpsc::Sender<AudioFrame<'static>>,
+    /// 处理链顺序与启用状态。
+    pub chain: Vec<ChainNode>,
     /// 一次性“降噪不可用”通知回调（仅调用一次）。
     pub on_degraded: Option<Box<dyn FnOnce() + Send + 'static>>,
 }
 
 impl MicWorkerConfig {
-    /// 以默认门限（-40 dBFS）、未静音、默认电平创建配置。
+    /// 以默认门限（-45 dBFS）、未静音、默认电平与默认链路创建配置。
     pub fn new(
         sample_rate: u32,
         frame_tx: tokio::sync::mpsc::Sender<AudioFrame<'static>>,
@@ -519,6 +537,7 @@ impl MicWorkerConfig {
             threshold_db: Arc::new(AtomicI32::new(DEFAULT_THRESHOLD_DB)),
             meter_db: Arc::new(AtomicU32::new(SILENCE_DBFS.to_bits())),
             frame_tx,
+            chain: default_chain(),
             on_degraded: None,
         }
     }
@@ -610,7 +629,7 @@ fn run_worker<C: WorkerClock, F: FnOnce() -> DenoisePipeline>(
 ) {
     // 管线（含 GigaEdge 上下文）必须在工作线程内创建、使用并销毁。
     let pipeline = pipeline_factory();
-    let mut processor = MicProcessor::new(config.sample_rate, pipeline);
+    let mut processor = MicProcessor::new_with_chain(config.sample_rate, pipeline, config.chain);
     let mut on_degraded = config.on_degraded;
     let mut next_deadline = clock.now() + BEAT_INTERVAL;
 
@@ -733,85 +752,75 @@ mod tests {
     }
 
     #[test]
-    fn level_exactly_at_threshold_passes() {
-        let mut gate = GateStateMachine::new();
-        // 边界语义：电平恰好等于门限视为达到（比较用 >= ，无浮点合成噪声）
-        assert_eq!(gate.decide(THRESHOLD, THRESHOLD), GateDecision::Pass);
-        assert_eq!(gate.hold_remaining(), HOLD_FRAMES);
+    fn continuous_gate_passes_above_and_attenuates_below_threshold() {
+        let mut gate = NoiseGate::new();
+        let mut loud = frame_at_dbfs(-30.0, FRAME);
+        let loud_input = loud.clone();
+        gate.process_frame(&mut loud, THRESHOLD);
+        assert!(
+            loud[100..]
+                .iter()
+                .zip(loud_input[100..].iter())
+                .all(|(a, b)| (a - b).abs() < 1e-6),
+            "门限以上应原样放行（仅起始极短包络建立被平滑）"
+        );
+
+        let mut gate = NoiseGate::new();
+        let mut quiet = frame_at_dbfs(-50.0, FRAME);
+        let quiet_input = quiet.clone();
+        gate.process_frame(&mut quiet, THRESHOLD);
+        let in_energy: f64 = quiet_input.iter().map(|s| (*s as f64).powi(2)).sum();
+        let out_energy: f64 = quiet.iter().map(|s| (*s as f64).powi(2)).sum();
+        assert!(
+            out_energy < in_energy * 0.05,
+            "门限以下应被明显压低：in={in_energy}, out={out_energy}"
+        );
     }
 
     #[test]
-    fn above_threshold_passes() {
-        let mut gate = GateStateMachine::new();
-        let frame = frame_at_dbfs(-35.0, FRAME);
-        assert_eq!(gate.step(&frame, THRESHOLD), GateDecision::Pass);
-        // 放行帧逐采样原样：状态机不返回修改后的帧，由调用方发送原帧——
-        // 这里断言状态机不持有/不改写输入（step 不返回数据），
-        // 并验证放行后的保持计数。
-        assert_eq!(gate.hold_remaining(), HOLD_FRAMES);
+    fn agc_disabled_keeps_original_frame_level() {
+        let mut processor = MicProcessor::new(48_000, DenoisePipeline::degraded());
+        let meter = AtomicU32::new(SILENCE_DBFS.to_bits());
+        let input = vec![0.05f32; FRAME];
+        processor.push_device_block(&input);
+        let result = processor.process_beat(false, -40.0, &meter);
+        let frame = result.frame.expect("达到门限应发送帧");
+        let expected = (0.05f32 * 32_767.0).round() as i16;
+        assert!(
+            frame.data.iter().all(|s| *s == expected),
+            "关闭 AGC 时应保持原始采样"
+        );
     }
 
     #[test]
-    fn hold_last_280ms_not_truncated() {
-        // 最后一个达标帧后 280ms 内（14 个后续帧）必须全部放行
-        let loud = frame_at_dbfs(-35.0, FRAME);
+    fn meter_shows_post_threshold_value() {
+        let mut processor = MicProcessor::new(48_000, DenoisePipeline::degraded());
+        let meter = AtomicU32::new(SILENCE_DBFS.to_bits());
         let quiet = frame_at_dbfs(-50.0, FRAME);
-        let mut gate = GateStateMachine::new();
-        assert_eq!(gate.step(&loud, THRESHOLD), GateDecision::Pass);
-        for i in 0..14 {
-            assert_eq!(
-                gate.step(&quiet, THRESHOLD),
-                GateDecision::Pass,
-                "第 {i} 个后续帧必须放行（280ms 内不截断词尾）"
-            );
-        }
+        processor.push_device_block(&quiet);
+        let result = processor.process_beat(false, -40.0, &meter);
+        assert!(result.frame.is_some());
+        assert!(
+            load_meter_db(&meter) < -60.0,
+            "低于门限被压低时，电平应明显下降"
+        );
+
+        let loud = frame_at_dbfs(-30.0, FRAME);
+        processor.push_device_block(&loud);
+        let result = processor.process_beat(false, -40.0, &meter);
+        assert!(result.frame.is_some());
+        let measured = load_meter_db(&meter);
+        assert!(
+            (measured - (-30.0)).abs() < 0.3,
+            "高于门限放行时电平应为实际帧电平，实际 {measured}"
+        );
+
+        // 本地静音时电平同样归零/静音
+        processor.push_device_block(&loud);
+        processor.process_beat(true, -40.0, &meter);
+        assert_eq!(load_meter_db(&meter), SILENCE_DBFS);
     }
 
-    #[test]
-    fn fifteenth_subsequent_frame_still_passes() {
-        let loud = frame_at_dbfs(-35.0, FRAME);
-        let quiet = frame_at_dbfs(-50.0, FRAME);
-        let mut gate = GateStateMachine::new();
-        assert_eq!(gate.step(&loud, THRESHOLD), GateDecision::Pass);
-        for i in 0..15 {
-            assert_eq!(gate.step(&quiet, THRESHOLD), GateDecision::Pass, "后续帧 {i}");
-        }
-        // 第 16 个后续帧起静音
-        assert_eq!(gate.step(&quiet, THRESHOLD), GateDecision::Silence);
-        assert_eq!(gate.step(&quiet, THRESHOLD), GateDecision::Silence);
-    }
-
-    #[test]
-    fn requalification_restarts_hold() {
-        let loud = frame_at_dbfs(-35.0, FRAME);
-        let quiet = frame_at_dbfs(-50.0, FRAME);
-        let mut gate = GateStateMachine::new();
-        assert_eq!(gate.step(&loud, THRESHOLD), GateDecision::Pass);
-        // 保持期第 10 帧重新达标 → 重新计 300ms（15 帧）
-        for _ in 0..10 {
-            assert_eq!(gate.step(&quiet, THRESHOLD), GateDecision::Pass);
-        }
-        assert_eq!(gate.step(&loud, THRESHOLD), GateDecision::Pass);
-        assert_eq!(gate.hold_remaining(), HOLD_FRAMES);
-        // 之后的 15 个低于门限帧仍放行，第 16 个静音
-        for i in 0..15 {
-            assert_eq!(gate.step(&quiet, THRESHOLD), GateDecision::Pass, "重计后续帧 {i}");
-        }
-        assert_eq!(gate.step(&quiet, THRESHOLD), GateDecision::Silence);
-    }
-
-    #[test]
-    fn mute_resets_gate_state() {
-        let loud = frame_at_dbfs(-35.0, FRAME);
-        let quiet = frame_at_dbfs(-50.0, FRAME);
-        let mut gate = GateStateMachine::new();
-        assert_eq!(gate.step(&loud, THRESHOLD), GateDecision::Pass);
-        gate.reset();
-        assert!(!gate.is_holding());
-        assert_eq!(gate.step(&quiet, THRESHOLD), GateDecision::Silence);
-        // 取消静音后立即恢复门限判定：达标即放行
-        assert_eq!(gate.step(&loud, THRESHOLD), GateDecision::Pass);
-    }
 }
 
 #[cfg(test)]
@@ -1012,44 +1021,54 @@ mod pipeline_tests {
     }
 
     #[test]
-    fn gigaedge_pipeline_degrade_resets_gate_hold_and_silences_quiet_beat() {
-        // 第 1 次返回满幅输出让门限打开并进入 300ms 保持；第 2 次出错降级。
-        let (pipeline, _calls, _lengths) = stub_pipeline(vec![
-            StubReply::Samples(vec![1.0; FRAME_SAMPLES]),
-            StubReply::Error(GigaEdgeError::Process),
-        ]);
+    fn gate_first_crops_quiet_input_before_denoise_pipeline() {
+        struct CaptureBackend {
+            inputs: Arc<Mutex<Vec<Vec<f32>>>>,
+        }
+        impl DenoiseBackend for CaptureBackend {
+            fn process(
+                &mut self,
+                input: &[f32],
+                _output: &mut [f32],
+            ) -> Result<usize, GigaEdgeError> {
+                self.inputs.lock().unwrap().push(input.to_vec());
+                Ok(0)
+            }
+        }
+        let inputs = Arc::new(Mutex::new(Vec::<Vec<f32>>::new()));
+        let pipeline = DenoisePipeline::from_backend(Box::new(CaptureBackend {
+            inputs: Arc::clone(&inputs),
+        }));
         let mut processor = MicProcessor::new(48_000, pipeline);
         let meter = AtomicU32::new(0);
         let quiet = vec![0.001f32; FRAME_SAMPLES]; // 约 -60 dBFS，低于 -40 门限
 
-        // 第 1 拍：降噪输出满幅 → 门限打开，保持计数 = 15。
         processor.push_device_block(&quiet);
-        let result1 = processor.process_beat(false, -40.0, &meter);
-        let frame1 = result1.frame.expect("未静音时每拍都有帧");
-        assert_eq!(frame1.data.as_ref(), &vec![32767i16; FRAME_SAMPLES]);
-        assert!(!result1.degraded_notice);
-        assert!(processor.gate().is_holding());
-        assert_eq!(processor.gate().hold_remaining(), HOLD_FRAMES);
+        let result = processor.process_beat(false, -40.0, &meter);
+        let frame = result.frame.expect("未静音时每拍都有帧");
+        assert!(frame.data.iter().all(|&s| s == 0));
+        assert!(load_meter_db(&meter) < -60.0);
+        {
+            let captured = inputs.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert!(
+                captured[0].iter().all(|&s| s.abs() < 1e-4),
+                "门限最先处理：安静输入应被压到近零后再进入降噪管线"
+            );
+        }
 
-        // 第 2 拍：处理出错降级。若未重置保持计数，quiet 会因保持期被放行；
-        // 重置后门限关闭，quiet 帧必须被判为静音（全零帧）。
-        processor.push_device_block(&quiet);
-        let result2 = processor.process_beat(false, -40.0, &meter);
-        assert!(result2.degraded_notice);
-        assert!(processor.is_degraded());
-        assert_eq!(processor.gate().hold_remaining(), 0, "降级必须重置门限保持计数");
-        let frame2 = result2.frame.expect("未静音时仍发送静音帧");
+        // 高于门限的帧放行进入管线
+        let loud = vec![0.05f32; FRAME_SAMPLES]; // 约 -26 dBFS
+        processor.push_device_block(&loud);
+        let _ = processor.process_beat(false, -40.0, &meter);
+        let captured = inputs.lock().unwrap();
         assert!(
-            frame2.data.iter().all(|&s| s == 0),
-            "降级后安静输入不得因旧保持期被放行"
+            captured
+                .iter()
+                .skip(1)
+                .any(|block| block.iter().any(|&s| s != 0.0)),
+            "达标帧应保留采样并进入降噪管线"
         );
-
-        // 第 3 拍：持续直通 + 门限关闭，仍为静音帧且不再通知。
-        processor.push_device_block(&quiet);
-        let result3 = processor.process_beat(false, -40.0, &meter);
-        assert!(!result3.degraded_notice);
-        let frame3 = result3.frame.expect("未静音时仍发送静音帧");
-        assert!(frame3.data.iter().all(|&s| s == 0));
     }
 
     #[test]
@@ -1437,17 +1456,15 @@ mod worker_tests {
         let mut processor = MicProcessor::new(48_000, DenoisePipeline::degraded());
         let meter = AtomicU32::new(0);
 
-        // 响亮输入使门限打开并进入保持。
+        // 响亮输入通过门限。
         processor.push_device_block(&vec![0.5f32; FRAME_SAMPLES]);
         let loud = processor.process_beat(false, -40.0, &meter);
         assert!(loud.frame.is_some());
-        assert!(processor.gate().is_holding());
 
-        // 静音拍：即使安静也丢弃输出帧，门限状态重置为关闭。
+        // 静音拍：即使安静也丢弃输出帧，门限状态重置。
         processor.push_device_block(&vec![0.001f32; FRAME_SAMPLES]);
         let muted = processor.process_beat(true, -40.0, &meter);
         assert!(muted.frame.is_none(), "静音时丢弃输出帧（连静音帧也不发）");
-        assert_eq!(processor.gate().hold_remaining(), 0, "静音必须重置门限");
 
         // 取消静音但当前帧低于门限：立即恢复门限规则 → 发送全零静音帧。
         processor.push_device_block(&vec![0.001f32; FRAME_SAMPLES]);

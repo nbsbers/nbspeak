@@ -28,23 +28,20 @@ fn main() {
     println!("cargo:rerun-if-changed={}", resources.display());
 
     let include = resources.join("include");
-    let import_lib = resources.join("lib").join("giga-edge-enhance.lib");
     assert!(shim_src.exists(), "缺少垫片源码：{}", shim_src.display());
-    assert!(import_lib.exists(), "缺少导入库：{}", import_lib.display());
 
     let obj = out_dir.join("gigaedge_shim.obj");
     let shim_dll = out_dir.join("gigaedge_shim.dll");
 
-    // /MD：与 giga-edge-enhance.dll 共享 UCRT 堆。写临时 bat 规避 cmd 引号转义问题。
+    // /MD：与 giga-edge-enhance.dll 共享 UCRT 堆；SDK 函数运行时动态加载。
     let vcvars = locate_vcvars64();
     let bat = out_dir.join("build_gigaedge_shim.bat");
     let script = format!(
-        "@echo off\r\ncall \"{vcvars}\" >nul\r\ncl /nologo /c /O2 /MD /W3 /D_CRT_SECURE_NO_WARNINGS /I\"{include}\" /Fo\"{obj}\" \"{src}\" || exit /b 1\r\nlink /nologo /DLL \"{obj}\" \"{lib}\" /OUT:\"{dll}\" || exit /b 1\r\n",
+        "@echo off\r\ncall \"{vcvars}\" >nul\r\ncl /nologo /c /O2 /MD /W3 /D_CRT_SECURE_NO_WARNINGS /I\"{include}\" /Fo\"{obj}\" \"{src}\" || exit /b 1\r\nlink /nologo /DLL \"{obj}\" /OUT:\"{dll}\" || exit /b 1\r\n",
         vcvars = vcvars.display(),
         include = include.display(),
         obj = obj.display(),
         src = shim_src.display(),
-        lib = import_lib.display(),
         dll = shim_dll.display(),
     );
     std::fs::write(&bat, script).expect("写入垫片构建脚本失败");
@@ -62,19 +59,19 @@ fn main() {
         );
     }
 
-    let runtime_dlls = [
-        "giga-edge-enhance.dll",
-        "onnxruntime.dll",
-        "onnxruntime_providers_shared.dll",
-        "fmt.dll",
-    ];
     for dir in [profile_dir, deps_dir] {
         fs::create_dir_all(&dir).expect("创建目标目录失败");
         copy_file(&shim_dll, &dir.join("gigaedge_shim.dll"));
-        for name in runtime_dlls {
-            copy_file(&resources.join("bin").join(name), &dir.join(name));
+        let gigaedge_dst = dir.join("gigaedge");
+        if gigaedge_dst.exists() {
+            fs::remove_dir_all(&gigaedge_dst).expect("清理旧 GigaEdge 运行时失败");
         }
-        copy_dir_recursive(&resources.join("models"), &dir.join("models"));
+        copy_dir_recursive(&resources.join("bin"), &gigaedge_dst);
+        let models_dst = dir.join("models");
+        if models_dst.exists() {
+            fs::remove_dir_all(&models_dst).expect("清理旧模型目录失败");
+        }
+        copy_dir_recursive(&resources.join("models"), &models_dst);
     }
 }
 

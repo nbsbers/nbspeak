@@ -121,11 +121,8 @@ jobs:
           $v = "${{ needs.verify-version.outputs.version }}"
           New-Item -ItemType Directory -Force dist | Out-Null
           rune bundle -p nbspeak-client --name nbspeak --id com.nbspeak.client --format win-dir `
-            --resource "crates/nbspeak-client/resources/gigaedge/bin/giga-edge-enhance.dll:giga-edge-enhance.dll" `
-            --resource "crates/nbspeak-client/resources/gigaedge/bin/onnxruntime.dll:onnxruntime.dll" `
-            --resource "crates/nbspeak-client/resources/gigaedge/bin/onnxruntime_providers_shared.dll:onnxruntime_providers_shared.dll" `
-            --resource "crates/nbspeak-client/resources/gigaedge/bin/fmt.dll:fmt.dll" `
             --resource "target/release/gigaedge_shim.dll:gigaedge_shim.dll" `
+            --resource "crates/nbspeak-client/resources/gigaedge/bin:gigaedge" `
             --resource "crates/nbspeak-client/resources/gigaedge/models:models" `
             --resource "crates/nbspeak-client/resources/gigaedge/LICENSE.txt:LICENSE.txt"
           # 便携包：资产名带版本与平台（便于校验/缓存/反馈版本），包内使用友好的 nbspeak 顶层目录

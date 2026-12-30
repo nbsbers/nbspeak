@@ -12,6 +12,7 @@ use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::prelude::RtcAudioTrack;
 
 use crate::audio::playback::{Mixer, OutputPlayer};
+use crate::audio::sfx::SoundEffect;
 use crate::session::notices::WARN_OUTPUT_UNAVAILABLE;
 use crate::session::runner::SessionEvent;
 
@@ -105,6 +106,15 @@ impl PlaybackLink {
 
     pub fn has_output(&self) -> bool {
         self.player.is_some()
+    }
+
+    /// 播放频道事件音效：独立通路，不经过语音处理、成员音量或软限幅。
+    pub fn play_sfx(&mut self, effect: SoundEffect) {
+        let samples = crate::audio::sfx::samples(effect);
+        if samples.is_empty() {
+            return;
+        }
+        lock_mixer(&self.mixer).play_sfx(samples);
     }
 
     /// 混音器当前源数量。

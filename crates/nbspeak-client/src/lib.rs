@@ -4,10 +4,15 @@ pub mod api;
 
 pub mod audio {
     pub mod capture;
+    pub mod chain;
     pub mod devices;
+    pub mod limiter;
     pub mod mic;
+    pub mod monitor;
+    pub mod normalizer;
     pub mod playback;
     pub mod resample;
+    pub mod sfx;
 }
 
 pub mod audio_prefs;

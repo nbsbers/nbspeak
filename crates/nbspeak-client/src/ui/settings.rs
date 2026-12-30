@@ -2,7 +2,8 @@
 
 use rune::{Cx, El, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, KitCx, Select, SelectAppearance, SelectOption, Slider, TextInput,
+    Button, ButtonVariant, KitCx, Select, SelectAppearance, SelectOption, Slider, Switch,
+    TextInput,
 };
 
 use crate::audio::devices::DEFAULT_DEVICE_ID;
@@ -98,6 +99,9 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     }
 
     let in_voice = s.session.is_some();
+    let testing = s.mic_test_active;
+    let audio_busy = in_voice || testing;
+    let busy_hint = if in_voice { "语音中" } else { "测音中" };
 
     // 设备（输入/输出）
     let input_options: Vec<SelectOption> = std::iter::once(SelectOption::new(
@@ -125,8 +129,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .fill()
         .current(Some(s.input_device_option()))
         .label("输入设备")
-        .help(if in_voice { "语音中" } else { "输入设备" })
-        .disabled(in_voice)
+        .help(if audio_busy { busy_hint } else { "输入设备" })
+        .disabled(audio_busy)
         .open_state(&s.input_device_select, |s: &mut UiState| {
             &mut s.input_device_select
         })
@@ -140,8 +144,8 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .fill()
         .current(Some(s.output_device_option()))
         .label("输出设备")
-        .help(if in_voice { "语音中" } else { "输出设备" })
-        .disabled(in_voice)
+        .help(if audio_busy { busy_hint } else { "输出设备" })
+        .disabled(audio_busy)
         .open_state(&s.output_device_select, |s: &mut UiState| {
             &mut s.output_device_select
         })
@@ -187,8 +191,16 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     // 麦克风
     let level = display_level(s);
     let joined = s.is_joined();
-    let mic_icon = mic_state_icon(s.local_muted, joined, &k, "settings-mic-icon");
-    let meter = level_bar(level, s.local_muted, joined, &k, "settings-mic-level");
+    let mic_visual_active = joined || testing;
+    let mic_muted = joined && s.local_muted;
+    let mic_icon = mic_state_icon(mic_muted, mic_visual_active, &k, "settings-mic-icon");
+    let meter = level_bar(
+        level,
+        mic_muted,
+        mic_visual_active,
+        &k,
+        "settings-mic-level",
+    );
     let threshold_slider = Slider::new("settings-threshold-slider", s.threshold as f32)
         .range(THRESHOLD_MIN as f32..=THRESHOLD_MAX as f32)
         .step(THRESHOLD_STEP as f32)
@@ -198,7 +210,45 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .value_text(format!("{} dBFS", s.threshold))
         .on_change(|s: &mut UiState, value, _| s.apply_threshold(value.round() as i32))
         .build(&k);
-    let mic_section = col()
+    let mic_test_label = if testing { "停止测音" } else { "测音" };
+    let mic_test_button = Button::new(mic_test_label)
+        .variant(if testing {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Neutral
+        })
+        .disabled(in_voice || s.is_closing())
+        .help(if in_voice {
+            "语音中"
+        } else if testing {
+            "停止测音"
+        } else {
+            "测音"
+        })
+        .on_press(|s: &mut UiState| s.toggle_mic_test())
+        .build(&k)
+        .key("settings-mic-test");
+    let mut mic_test_row = row()
+        .key("settings-mic-test-row")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("测音")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .grow(1.0),
+        );
+    if audio_busy {
+        mic_test_row = mic_test_row.child(
+            text(busy_hint)
+                .key("settings-mic-test-state")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
+    let mic_test_row = mic_test_row.child(mic_test_button);
+    let mut mic_section = col()
         .key("settings-mic")
         .w_full()
         .gap(6.0)
@@ -230,11 +280,75 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                         .color(c.text_base),
                 ),
         )
-        .child(threshold_slider);
+        .child(threshold_slider)
+        .child(mic_test_row);
+    if let Some(error) = &s.mic_test_error {
+        mic_section = mic_section.child(
+            text(error.clone())
+                .key("settings-mic-test-error")
+                .font(k.ty.small)
+                .color(c.warning.fg),
+        );
+    }
+
+    let mut processing_section = col()
+        .key("settings-processing")
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .key("settings-processing-header")
+                .w_full()
+                .center_y()
+                .child(
+                    text("声音处理")
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted)
+                        .grow(1.0),
+                ),
+        );
+    if audio_busy {
+        processing_section = processing_section.child(
+            text(busy_hint)
+                .key("settings-processing-state")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
+    let denoise_switch = Switch::new(s.denoise_enabled)
+        .label("降噪")
+        .hide_label()
+        .disabled(audio_busy)
+        .on_toggle(|s: &mut UiState| s.set_denoise_enabled(!s.denoise_enabled))
+        .build(&k)
+        .key("settings-denoise")
+        .help(if audio_busy { busy_hint } else { "降噪" });
+    let mut denoise_row = row()
+        .key("settings-denoise-row")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("降噪")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .grow(1.0),
+        );
+    if audio_busy {
+        denoise_row = denoise_row.child(
+            text(busy_hint)
+                .key("settings-denoise-state")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
+    processing_section = processing_section.child(denoise_row.child(denoise_switch));
 
     // 更新
     let update_label = if in_voice && s.page == crate::ui::Page::Settings {
         "语音中"
+    } else if testing {
+        "测音中"
     } else if matches!(s.update, UpdateStatus::Idle) {
         "检查更新"
     } else {
@@ -244,7 +358,13 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let update_button = Button::new(update_label)
         .variant(ButtonVariant::Neutral)
         .disabled(update_disabled)
-        .help(if update_disabled && in_voice { "语音中" } else { "检查更新" })
+        .help(if update_disabled && in_voice {
+            "语音中"
+        } else if update_disabled && testing {
+            "测音中"
+        } else {
+            "检查更新"
+        })
         .on_press(|s: &mut UiState| s.start_update())
         .build(&k)
         .key("settings-update-btn");
@@ -293,6 +413,7 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .child(identity)
         .child(device_section)
         .child(mic_section)
+        .child(processing_section)
         .child(update_section);
 
     build_modal(s, &k, &mut layer);
@@ -303,6 +424,9 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
 pub fn update_status_text(s: &UiState) -> Option<String> {
     if s.session.is_some() && s.page == crate::ui::Page::Settings {
         return Some("语音中".to_string());
+    }
+    if s.mic_test_active && s.page == crate::ui::Page::Settings {
+        return Some("测音中".to_string());
     }
     match &s.update {
         UpdateStatus::Idle => None,
@@ -393,6 +517,9 @@ mod tests {
             "settings-mic-level",
             "settings-threshold-slider",
             "settings-threshold-value",
+            "settings-mic-test",
+            "settings-processing",
+            "settings-denoise",
             "settings-update",
             "settings-version",
             "settings-update-btn",
@@ -410,14 +537,22 @@ mod tests {
             "系统默认",
             "麦克风",
             "噪声门限",
-            "-40 dBFS",
+            "-45 dBFS",
+            "测音",
+            "声音处理",
+            "降噪",
             "更新",
             "当前版本",
             "检查更新",
         ] {
             assert!(tree.contains(needle), "设置页缺少 {needle}: {tree}");
         }
+        assert!(rt.state.denoise_enabled);
+        assert_eq!(rt.state.threshold, -45);
         assert!(!has_key(&rt, "settings-error"));
+        assert!(!has_key(&rt, "settings-denoise-model-trigger"));
+        assert!(!has_key(&rt, "settings-denoise-backend-trigger"));
+        assert!(!has_key(&rt, "settings-chain-normalizer"));
         assert!(!has_key(&rt, "settings-update-status"));
         for forbidden in ["双击", "说明", "教程", "已知限制", "解释"] {
             assert!(!tree.contains(forbidden), "设置页不应出现说明文案 {forbidden}: {tree}");
@@ -497,13 +632,88 @@ mod tests {
     }
 
     #[test]
+    fn denoise_switch_toggles_persists_and_disables_in_voice() {
+        let prefs_root = std::env::temp_dir().join(format!(
+            "nbspeak-settings-processing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&prefs_root);
+        let mut state = settings_state();
+        state.set_prefs_root(prefs_root.clone());
+        let mut rt = runtime(state);
+        assert!(rt.state.denoise_enabled);
+
+        click(&mut rt, "settings-denoise");
+        assert!(!rt.state.denoise_enabled);
+        let loaded = crate::audio_prefs::AudioPrefs::load(&prefs_root);
+        assert!(!loaded.denoise_enabled);
+        let chain = crate::audio::chain::client_chain(false);
+        assert_eq!(chain[0].node, crate::audio::chain::ProcessingNode::Denoise);
+        assert!(!chain[0].enabled);
+        assert_eq!(chain[1].node, crate::audio::chain::ProcessingNode::NoiseGate);
+        assert!(chain[1].enabled);
+        assert_eq!(chain[2].node, crate::audio::chain::ProcessingNode::Normalizer);
+        assert!(chain[2].enabled);
+
+        // 语音中禁用，点击不改变状态
+        let mut in_voice = settings_state();
+        in_voice.set_prefs_root(prefs_root.clone());
+        in_voice.session = Some(crate::ui::state::fake_session());
+        in_voice.apply_snapshot(joined_snapshot(0.0));
+        let mut rt = runtime(in_voice);
+        assert!(find_el(&rt, "settings-denoise").disabled);
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("语音中"));
+        click(&mut rt, "settings-denoise");
+        assert!(rt.state.denoise_enabled);
+        let _ = std::fs::remove_dir_all(&prefs_root);
+    }
+
+    #[test]
+    fn mic_test_button_toggles_stops_and_disables_in_voice() {
+        let mut state = settings_state();
+        state.mic_test_active = true;
+        state.mic_test_level = 0.5;
+        let mut rt = runtime(state);
+        assert!(has_key(&rt, "settings-mic-test"));
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("停止测音"));
+        assert!(tree.contains("测音中"));
+        assert_eq!(
+            find_el(&rt, "settings-mic-level-fill").rect[2],
+            36.0,
+            "测音时电平条显示测音电平"
+        );
+        assert!(find_el(&rt, "settings-input-device-trigger").disabled);
+        assert!(find_el(&rt, "settings-output-device-trigger").disabled);
+        assert!(find_el(&rt, "settings-denoise").disabled);
+        assert!(find_el(&rt, "settings-update-btn").disabled);
+
+        click(&mut rt, "settings-mic-test");
+        assert!(!rt.state.mic_test_active);
+        assert_eq!(rt.state.mic_test_level, 0.0);
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("测音"));
+        assert!(!tree.contains("测音中"));
+
+        // 语音中测音按钮禁用
+        let mut voice = settings_state();
+        voice.session = Some(crate::ui::state::fake_session());
+        voice.apply_snapshot(joined_snapshot(0.0));
+        let rt = runtime(voice);
+        assert!(find_el(&rt, "settings-mic-test").disabled);
+        let button = find_el(&rt, "settings-mic-test");
+        assert_eq!(button.label.as_deref(), Some("测音"));
+    }
+
+    #[test]
     fn threshold_slider_keyboard_steps_and_clamps() {
         let mut rt = runtime(settings_state());
         rt.update(|_, tx| tx.focus("settings-threshold-slider", true));
         rt.frame(0.0);
         rt.key(KeyEvent { key: Key::Right, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.threshold, -39);
+        assert_eq!(rt.state.threshold, -44);
         rt.key(KeyEvent { key: Key::End, mods: Mods::default() });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.threshold, -20);
@@ -542,6 +752,19 @@ mod tests {
         let rt = runtime(s);
         assert_eq!(find_el(&rt, "settings-mic-level-fill").rect[2], 0.0);
         assert!(has_key(&rt, "settings-mic-icon-slash"));
+
+        // 未加入语音但测音中：显示测音电平
+        let mut s = settings_state();
+        s.mic_test_active = true;
+        s.mic_test_level = 0.5;
+        let rt = runtime(s);
+        let fill = find_el(&rt, "settings-mic-level-fill");
+        assert!(
+            (fill.rect[2] - 36.0).abs() < 0.6,
+            "测音电平条宽度应随电平变化：{}",
+            fill.rect[2]
+        );
+        assert!(has_key(&rt, "settings-mic-icon-mic"));
     }
 
     #[test]

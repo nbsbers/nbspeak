@@ -19,7 +19,7 @@ rustup target list --installed   # 包含 x86_64-pc-windows-msvc
 ## 依赖资源
 
 ```powershell
-pwsh -File scripts/fetch-gigaedge.ps1        # GigaEdge 分发包 + quality48 模型（SHA256 校验）
+pwsh -File scripts/fetch-gigaedge.ps1        # GigaEdge ONNX 分发包 + quality48 模型（SHA256 校验）
 pwsh -File scripts/fetch-livekit-server.ps1  # livekit-server 1.14.1 → tools/
 ```
 

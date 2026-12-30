@@ -36,7 +36,12 @@ pub struct ShimHandle {
     _private: [u8; 0],
 }
 
-type ShimCreateFn = unsafe extern "C" fn(config_path: *const c_char, sample_rate: u32, out: *mut *mut ShimHandle) -> i32;
+type ShimCreateFn = unsafe extern "C" fn(
+    backend_dir: *const c_char,
+    config_path: *const c_char,
+    sample_rate: u32,
+    out: *mut *mut ShimHandle,
+) -> i32;
 type ShimProcessFn = unsafe extern "C" fn(
     handle: *mut ShimHandle,
     input: *const f32,
@@ -123,19 +128,36 @@ impl GigaEdge {
     /// `model_path` 改写为绝对路径写入临时配置再传给 SDK。
     pub fn open(config_path: &Path, sample_rate: u32) -> Result<GigaEdge, GigaEdgeError> {
         let config_path = abs_forward(config_path).ok_or(GigaEdgeError::BadArgs)?;
-        let model_path = match config_path.rsplit_once('/') {
-            Some((dir, _)) => format!("{dir}/model.onnx"),
+        let dir = match config_path.rsplit_once('/') {
+            Some((dir, _)) => dir,
             None => return Err(GigaEdgeError::BadArgs),
         };
         let original = std::fs::read_to_string(&config_path)
             .map_err(|_| GigaEdgeError::Init)?;
+        let model_file = original
+            .lines()
+            .map(str::trim_start)
+            .find_map(|line| line.strip_prefix("model_path:"))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(GigaEdgeError::Init)?;
+        let model_path = if Path::new(model_file).is_absolute() {
+            model_file.replace('\\', "/")
+        } else {
+            format!("{dir}/{model_file}")
+        };
         let adjusted = with_absolute_model_path(&original, &model_path)
             .ok_or(GigaEdgeError::Init)?;
 
+        let backend_dir = Self::backend_dir().ok_or(GigaEdgeError::Init)?;
+        let backend_c = CString::new(backend_dir.to_string_lossy().as_ref())
+            .map_err(|_| GigaEdgeError::BadArgs)?;
+
         // 临时配置（采集线程串行创建上下文）
         let temp_config = std::env::temp_dir().join(format!(
-            "nbspeak-gigaedge-{}.yaml",
-            std::process::id()
+            "nbspeak-gigaedge-{}-{}.yaml",
+            std::process::id(),
+            config_path.len()
         ));
         std::fs::write(&temp_config, adjusted).map_err(|_| GigaEdgeError::Init)?;
 
@@ -143,7 +165,14 @@ impl GigaEdge {
             .map_err(|_| GigaEdgeError::BadArgs)?;
         let api = Box::new(ShimApi::load()?);
         let mut handle: *mut ShimHandle = std::ptr::null_mut();
-        let rc = unsafe { (api.create)(path_c.as_ptr(), sample_rate, &mut handle) };
+        let rc = unsafe {
+            (api.create)(
+                backend_c.as_ptr(),
+                path_c.as_ptr(),
+                sample_rate,
+                &mut handle,
+            )
+        };
         let _ = std::fs::remove_file(&temp_config); // SDK 只在 Init 时读配置
         if rc != GEE_SHIM_OK || handle.is_null() {
             return Err(map_create_error(rc));
@@ -157,22 +186,34 @@ impl GigaEdge {
 
     /// 从可执行文件所在目录解析 `models/quality48/onnx/config.yaml`。
     pub fn default_config_path() -> Option<PathBuf> {
-        std::env::current_exe()
-            .ok()?
-            .parent()?
-            .join("models")
-            .join("quality48")
-            .join("onnx")
-            .join("config.yaml")
-            .into()
+        Some(
+            std::env::current_exe()
+                .ok()?
+                .parent()?
+                .join("models")
+                .join("quality48")
+                .join("onnx")
+                .join("config.yaml"),
+        )
     }
 
-    /// 链接冒烟：仅加载垫片 DLL 与 SDK DLL（不初始化模型、不开上下文）。
+    /// ONNX 后端 SDK 目录（`gigaedge/onnx`）。
+    pub fn backend_dir() -> Option<PathBuf> {
+        Some(
+            std::env::current_exe()
+                .ok()?
+                .parent()?
+                .join("gigaedge")
+                .join("onnx"),
+        )
+    }
+
+    /// 链接冒烟：仅加载垫片 DLL（不初始化模型、不开上下文）。
     pub fn shim_available() -> bool {
         matches!(ShimApi::load(), Ok(_))
     }
 
-    /// 以默认配置路径初始化 `quality48`。
+    /// 以固定的 quality48 ONNX 模型初始化。
     pub fn open_default(sample_rate: u32) -> Result<GigaEdge, GigaEdgeError> {
         let path = Self::default_config_path().ok_or(GigaEdgeError::BadArgs)?;
         GigaEdge::open(&path, sample_rate)

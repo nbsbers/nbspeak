@@ -369,13 +369,11 @@ fn channel_card(
             .collect()
     };
 
-    let id_open = channel_id.clone();
     let open_area = row()
         .key(format!("channel-open-{}", channel_id))
         .grow(1.0)
         .center_y()
         .gap(6.0)
-        .on_double_press(move |s: &mut UiState| s.join_channel(&id_open))
         .child(
             text(channel.name.clone())
                 .key(format!("channel-name-{}", channel_id))
@@ -491,6 +489,7 @@ fn channel_card(
         });
     }
 
+    let id_double = channel_id.clone();
     let mut card = col()
         .key(format!("channel-{}", channel_id))
         .w_full()
@@ -500,6 +499,7 @@ fn channel_card(
         .radius(k.radius.md)
         .border(1.0, if joined { c.bg_accent } else { c.border_base })
         .fill(if joined { c.layer_03 } else { c.layer_02 })
+        .on_double_press(move |s: &mut UiState| s.join_channel(&id_double))
         .child(header);
     if !realtime_members.is_empty() {
         card = card.child(members_col);
@@ -1213,6 +1213,23 @@ mod tests {
         rt2.frame(0.0);
         double_click(&mut rt2, "channel-open-c2");
         assert_eq!(rt2.state.joining_channel_id.as_deref(), Some("c1"));
+
+        // 卡片下方成员区域/空白区域双击同样进入频道
+        let mut rt3 = runtime_scene("home-channels");
+        let card = find_el(&rt3, "channel-c1");
+        let x = card.rect[0] + card.rect[2] * 0.5;
+        let y = card.rect[1] + card.rect[3] - 4.0;
+        rt3.pointer_down(x, y);
+        rt3.pointer_up(x, y);
+        rt3.frame(0.0);
+        rt3.pointer_down(x, y);
+        rt3.pointer_up(x, y);
+        rt3.frame(0.0);
+        assert_eq!(
+            rt3.state.joining_channel_id.as_deref(),
+            Some("c1"),
+            "双击频道卡片任意区域都应加入"
+        );
     }
 
     #[test]

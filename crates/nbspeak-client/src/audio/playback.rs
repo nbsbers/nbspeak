@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use tokio::sync::mpsc;
 
+use super::limiter::soft_limit_sample;
 use super::resample::Resampler;
 
 /// 每路缓冲容量：200ms @ 48 kHz = 9600 采样。
@@ -26,6 +27,8 @@ struct MixerSource {
 #[derive(Debug)]
 pub struct Mixer<K: Ord> {
     sources: BTreeMap<K, MixerSource>,
+    /// 频道事件音效独立通路：不经过语音混音、成员增益或软限幅。
+    sfx: VecDeque<f32>,
     capacity: usize,
     master_gain: f32,
 }
@@ -35,6 +38,7 @@ impl<K: Ord> Mixer<K> {
     pub fn new(capacity: usize) -> Mixer<K> {
         Mixer {
             sources: BTreeMap::new(),
+            sfx: VecDeque::new(),
             capacity,
             master_gain: 1.0,
         }
@@ -88,6 +92,12 @@ impl<K: Ord> Mixer<K> {
             .is_none()
     }
 
+    /// 播放频道事件音效（替换上一段音效），不经过语音链路处理。
+    pub fn play_sfx(&mut self, samples: &[f32]) {
+        self.sfx.clear();
+        self.sfx.extend(samples.iter().copied());
+    }
+
     /// 移除一个源（其缓冲数据不再参与混合）。
     pub fn remove_source(&mut self, key: &K) -> bool {
         self.sources.remove(key).is_some()
@@ -118,17 +128,20 @@ impl<K: Ord> Mixer<K> {
     /// 清空全部源（离开房间/最终断开时）。
     pub fn clear(&mut self) {
         self.sources.clear();
+        self.sfx.clear();
     }
 
-    /// 混合 `out.len()` 个采样到 `out`：每路采样乘该路增益后求和，
-    /// 再乘整体增益，结果 clamp 到 [-1.0, 1.0]。
+    /// 混合 `out.len()` 个采样到 `out`：语音源乘自身增益求和后乘整体增益并软限幅；
+    /// 音效独立叠加，不经过软限幅，仅乘整体增益，最终只做输出范围保护。
     pub fn mix_into(&mut self, out: &mut [f32]) {
         for slot in out.iter_mut() {
             let mut sum = 0.0f32;
             for src in self.sources.values_mut() {
                 sum += src.samples.pop_front().unwrap_or(0.0) * src.gain;
             }
-            *slot = (sum * self.master_gain).clamp(-1.0, 1.0);
+            let voice = soft_limit_sample(sum * self.master_gain);
+            let sfx = self.sfx.pop_front().unwrap_or(0.0) * self.master_gain;
+            *slot = (voice + sfx).clamp(-1.0, 1.0);
         }
     }
 }
@@ -395,6 +408,23 @@ mod tests {
     }
 
     #[test]
+    fn sfx_bypasses_voice_limiter_and_member_gain_and_only_follows_master_gain() {
+        let mut m = mixer();
+        m.add_source("voice".into());
+        m.set_source_gain(&"voice".into(), 2.0);
+        m.push(&"voice".into(), &[0.0]);
+        m.play_sfx(&[0.95]);
+        let mut out = vec![0.0];
+        m.mix_into(&mut out);
+        assert!((out[0] - 0.95).abs() < 1e-6, "音效应保持原始采样，不受成员增益影响");
+
+        m.set_master_gain(0.5);
+        m.play_sfx(&[0.95]);
+        m.mix_into(&mut out);
+        assert!((out[0] - 0.475).abs() < 1e-6, "音效只受整体音量影响");
+    }
+
+    #[test]
     fn two_sources_sum_together() {
         let mut m = mixer();
         assert!(m.add_source("a".into()));
@@ -426,12 +456,12 @@ mod tests {
         );
         // b 路独立添加，不受 a 路溢出影响
         m.add_source("b".into());
-        m.push(&"b".into(), &[1.0; 10]);
+        m.push(&"b".into(), &[0.7; 10]);
         assert_eq!(m.buffered(&"b".into()), Some(10));
         // a 耗尽后 b 继续正常播放
         let mut out2 = vec![0.0; 10];
         m.mix_into(&mut out2);
-        assert_eq!(out2, [1.0; 10]);
+        assert_eq!(out2, [0.7; 10]);
     }
 
     #[test]
@@ -466,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn summing_clips_without_wrapping() {
+    fn summing_is_soft_limited_without_wrapping() {
         let mut m = mixer();
         m.add_source("a".into());
         m.add_source("b".into());
@@ -474,7 +504,7 @@ mod tests {
         m.push(&"b".into(), &[0.9]);
         let mut out = vec![0.0; 1];
         m.mix_into(&mut out);
-        assert_eq!(out[0], 1.0, "超出 1.0 必须削波");
+        assert!(out[0] > 0.9 && out[0] < 1.0, "超出拐点应平滑限幅：{}", out[0]);
         let mut m2 = mixer();
         m2.add_source("a".into());
         m2.add_source("b".into());
@@ -482,7 +512,11 @@ mod tests {
         m2.push(&"b".into(), &[-0.9]);
         let mut out2 = vec![0.0; 1];
         m2.mix_into(&mut out2);
-        assert_eq!(out2[0], -1.0, "低于 -1.0 必须削波且不回绕");
+        assert!(
+            out2[0] < -0.9 && out2[0] > -1.0,
+            "反向超出也应平滑限幅且不回绕：{}",
+            out2[0]
+        );
     }
 
     #[test]
@@ -735,15 +769,15 @@ mod tests {
     }
 
     #[test]
-    fn two_hundred_percent_gain_clips_without_wrapping() {
+    fn two_hundred_percent_gain_is_soft_limited_without_wrapping() {
         let mut m = mixer();
         m.add_source("a".into());
         m.push(&"a".into(), &[0.8, -0.8]);
         m.set_source_gain(&"a".into(), 2.0);
         let mut out = vec![0.0; 2];
         m.mix_into(&mut out);
-        assert_eq!(out[0], 1.0, "200% 正向削波");
-        assert_eq!(out[1], -1.0, "200% 负向削波不回绕");
+        assert!(out[0] > 0.99 && out[0] < 1.0, "200% 正向应软限幅：{}", out[0]);
+        assert!(out[1] < -0.99 && out[1] > -1.0, "200% 负向应软限幅且不回绕：{}", out[1]);
         assert_eq!(m.source_gain(&"a".into()), Some(2.0));
         // 超范围夹取
         m.set_source_gain(&"a".into(), 99.0);

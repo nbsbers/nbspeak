@@ -1,4 +1,4 @@
-# 下载 GigaEdge Enhance v1.0.0 分发包与 quality48 模型（SHA256 校验）到
+# 下载 GigaEdge Enhance v1.0.0 ONNX 分发包与 quality48 模型（SHA256 校验）到
 # crates/nbspeak-client/resources/gigaedge/。
 # 国内网络：-HfBase https://hf-mirror.com/ai-sage/GigaEdge-Enhance/resolve/main
 param(
@@ -29,28 +29,33 @@ function Get-PinnedFile {
     Write-Host "下载并校验通过: $(Split-Path $Dest -Leaf)"
 }
 
-$zip = Join-Path $work "gigaedge-enhance-windows-x64-onnx-v1.0.0.zip"
-Get-PinnedFile "https://github.com/salute-developers/giga-edge-enhance/releases/download/v1.0.0/gigaedge-enhance-windows-x64-onnx-v1.0.0.zip" $zip "a2159f2a40abea8a28d9a7a526c902bfecf4488f999186801b3af67c7ed59cc1"
+$zipOnnx = Join-Path $work "gigaedge-enhance-windows-x64-onnx-v1.0.0.zip"
+Get-PinnedFile "https://github.com/salute-developers/giga-edge-enhance/releases/download/v1.0.0/gigaedge-enhance-windows-x64-onnx-v1.0.0.zip" $zipOnnx "a2159f2a40abea8a28d9a7a526c902bfecf4488f999186801b3af67c7ed59cc1"
 
-$modelDir = Join-Path $res "models/quality48/onnx"
-New-Item -ItemType Directory -Force $modelDir | Out-Null
-Get-PinnedFile "$HfBase/quality48/onnx/config.yaml" (Join-Path $modelDir "config.yaml") "6f8fb18bd7b868d8079265c0c061778a0f5bdc55d942ae30c1c369aeaacb5309"
-Get-PinnedFile "$HfBase/quality48/onnx/model.onnx" (Join-Path $modelDir "model.onnx") "ff227f44600ca71fb54b4902c5ebe698ce812a110c2d4b400f96d959a69dde85"
+$qualityDir = Join-Path $res "models/quality48/onnx"
+New-Item -ItemType Directory -Force $qualityDir | Out-Null
+Get-PinnedFile "$HfBase/quality48/onnx/config.yaml" (Join-Path $qualityDir "config.yaml") "6f8fb18bd7b868d8079265c0c061778a0f5bdc55d942ae30c1c369aeaacb5309"
+Get-PinnedFile "$HfBase/quality48/onnx/model.onnx" (Join-Path $qualityDir "model.onnx") "ff227f44600ca71fb54b4902c5ebe698ce812a110c2d4b400f96d959a69dde85"
 
-$unpacked = Join-Path $work "unpacked"
-if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
-Expand-Archive $zip -DestinationPath $unpacked -Force
+foreach ($d in "models/hybrid48", "models/quality48/tflite", "models/hybrid48/onnx", "models/hybrid48/tflite") {
+    $extra = Join-Path $res $d
+    if (Test-Path $extra) { Remove-Item -Recurse -Force $extra }
+}
+
+$unpackedOnnx = Join-Path $work "unpacked-onnx"
+if (Test-Path $unpackedOnnx) { Remove-Item -Recurse -Force $unpackedOnnx }
+Expand-Archive $zipOnnx -DestinationPath $unpackedOnnx -Force
 
 foreach ($d in "include", "lib", "bin") {
     $dest = Join-Path $res $d
     if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
 }
-Copy-Item -Recurse "$unpacked/include" "$res/include"
+Copy-Item -Recurse "$unpackedOnnx/include" "$res/include"
 New-Item -ItemType Directory -Force "$res/lib" | Out-Null
-Copy-Item "$unpacked/lib/*.lib" "$res/lib/"
-New-Item -ItemType Directory -Force "$res/bin" | Out-Null
-Copy-Item "$unpacked/bin/*.dll" "$res/bin/"
-Copy-Item "$unpacked/share/licenses/enhance/LICENSE.txt" "$res/LICENSE.txt" -Force
+Copy-Item "$unpackedOnnx/lib/*.lib" "$res/lib/"
+New-Item -ItemType Directory -Force "$res/bin/onnx" | Out-Null
+Copy-Item "$unpackedOnnx/bin/*.dll" "$res/bin/onnx/"
+Copy-Item "$unpackedOnnx/share/licenses/enhance/LICENSE.txt" "$res/LICENSE.txt" -Force
 
 $fail = 0
 $total = 0

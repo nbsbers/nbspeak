@@ -14,7 +14,9 @@ use crate::api::{
     ApiClient, ApiError, ChannelDetail, ChannelInfo, CreatedDomain, DomainDetail, DomainSummary,
     Profile, RegisteredIdentity,
 };
+use crate::audio::chain::client_chain;
 use crate::audio::devices::{self, AudioDevice, DEFAULT_DEVICE_ID};
+use crate::audio::monitor::{self, MicTestOptions, MicTestSession};
 use crate::audio_prefs::AudioPrefs;
 use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::identity_store::{
@@ -36,7 +38,7 @@ pub const CHANNEL_NAME_MAX_LEN: usize = 32;
 pub const THRESHOLD_MIN: i32 = -60;
 pub const THRESHOLD_MAX: i32 = -20;
 pub const THRESHOLD_STEP: i32 = 1;
-pub const THRESHOLD_DEFAULT: i32 = -40;
+pub const THRESHOLD_DEFAULT: i32 = -45;
 
 pub const MASTER_VOLUME_DEFAULT: u8 = 100;
 pub const MASTER_VOLUME_STEP: u8 = 5;
@@ -255,8 +257,14 @@ pub struct UiState {
     pub output_devices: Vec<AudioDevice>,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
+    pub denoise_enabled: bool,
     pub input_device_select: SelectState,
     pub output_device_select: SelectState,
+    // 测音
+    pub mic_test: Option<MicTestSession>,
+    pub mic_test_active: bool,
+    pub mic_test_level: f32,
+    pub mic_test_error: Option<String>,
     // 反馈/桥接
     pub copied_until: Option<Instant>,
     pub last_copied: Option<String>,
@@ -311,8 +319,13 @@ impl Default for UiState {
             output_devices: Vec::new(),
             input_device: None,
             output_device: None,
+            denoise_enabled: true,
             input_device_select: SelectState::default(),
             output_device_select: SelectState::default(),
+            mic_test: None,
+            mic_test_active: false,
+            mic_test_level: 0.0,
+            mic_test_error: None,
             copied_until: None,
             last_copied: None,
             app_handle: None,
@@ -339,6 +352,7 @@ impl UiState {
         self.member_volumes = prefs.member_volumes;
         self.input_device = prefs.input_device;
         self.output_device = prefs.output_device;
+        self.denoise_enabled = prefs.denoise_enabled;
         self.refresh_audio_devices();
         let loaded = match self.identity_store.as_ref() {
             Some(store) => store.load(),
@@ -482,6 +496,7 @@ impl UiState {
     }
 
     fn release_session_now(&mut self) {
+        self.stop_mic_test();
         if let Some(handle) = self.session.take() {
             let _ = handle.leave();
             // Drop 句柄：命令通道关闭后会话线程同样走 Left 清理路径并释放音频设备。
@@ -1427,6 +1442,7 @@ impl UiState {
         if self.close_flow.is_closing() || self.joining_channel_id.is_some() {
             return;
         }
+        self.stop_mic_test();
         if self.joined_channel_id.as_deref() == Some(channel_id) {
             return;
         }
@@ -1462,6 +1478,7 @@ impl UiState {
         options.member_volumes = self.member_volumes.clone();
         options.input_device = self.input_device.clone();
         options.output_device = self.output_device.clone();
+        options.mic_chain = client_chain(self.denoise_enabled);
         match SessionHandle::try_spawn(options) {
             Ok(mut handle) => {
                 let events = if self.app_handle.is_some() {
@@ -1597,6 +1614,9 @@ impl UiState {
         if let Some(session) = &self.session {
             session.set_threshold_db(clamped);
         }
+        if let Some(test) = &self.mic_test {
+            test.set_threshold_db(clamped);
+        }
     }
 
     pub fn toggle_muted_with_session(&mut self) -> bool {
@@ -1664,6 +1684,7 @@ impl UiState {
             member_volumes: self.member_volumes.clone(),
             input_device: self.input_device.clone(),
             output_device: self.output_device.clone(),
+            denoise_enabled: self.denoise_enabled,
         };
         let _ = prefs.save(root);
     }
@@ -1694,14 +1715,117 @@ impl UiState {
 
     /// 选择输入设备并持久化；`None` 表示系统默认。
     pub fn set_input_device(&mut self, device_id: Option<String>) {
+        if self.mic_test_active {
+            return;
+        }
         self.input_device = device_id;
         self.save_audio_prefs();
     }
 
     /// 选择输出设备并持久化；`None` 表示系统默认。
     pub fn set_output_device(&mut self, device_id: Option<String>) {
+        if self.mic_test_active {
+            return;
+        }
         self.output_device = device_id;
         self.save_audio_prefs();
+    }
+
+    /// 降噪开关：仅非语音/测音中可修改并持久化（下一场语音使用）。
+    pub fn set_denoise_enabled(&mut self, enabled: bool) {
+        if self.session.is_some() || self.mic_test_active {
+            return;
+        }
+        self.denoise_enabled = enabled;
+        self.save_audio_prefs();
+    }
+
+    /// 开始/停止设置页测音。
+    pub fn toggle_mic_test(&mut self) {
+        if self.mic_test_active {
+            self.stop_mic_test();
+        } else {
+            self.start_mic_test();
+        }
+    }
+
+    /// 开始测音：采集选中输入设备，按当前处理配置直接播放到选中输出设备。
+    pub fn start_mic_test(&mut self) {
+        if self.mic_test_active || self.session.is_some() || self.is_closing() {
+            return;
+        }
+        self.mic_test_error = None;
+        let options = MicTestOptions {
+            input_device: self.input_device.clone(),
+            output_device: self.output_device.clone(),
+            threshold_db: self.threshold,
+            chain: client_chain(self.denoise_enabled),
+        };
+        match monitor::start(options) {
+            Ok(session) => {
+                let meter = session.meter_shared();
+                let stop = session.stop_flag();
+                let warnings = session.warning_shared();
+                self.mic_test = Some(session);
+                self.mic_test_active = true;
+                self.mic_test_level = 0.0;
+                self.spawn_mic_test_bridge(meter, stop, warnings);
+            }
+            Err(message) => {
+                self.mic_test_active = false;
+                self.mic_test_level = 0.0;
+                self.mic_test_error = Some(short_mic_test_error(&message));
+            }
+        }
+    }
+
+    /// 停止测音并释放输入/输出设备。
+    pub fn stop_mic_test(&mut self) {
+        if let Some(mut session) = self.mic_test.take() {
+            session.stop();
+        }
+        self.mic_test_active = false;
+        self.mic_test_level = 0.0;
+        self.mic_test_error = None;
+    }
+
+    fn spawn_mic_test_bridge(
+        &self,
+        meter: Arc<std::sync::atomic::AtomicU32>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        warnings: Arc<std::sync::Mutex<Option<String>>>,
+    ) {
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("nbspeak mic test bridge".to_string())
+            .spawn(move || loop {
+                thread::sleep(Duration::from_millis(40));
+                let stopped = stop.load(Ordering::SeqCst);
+                let db = f32::from_bits(meter.load(Ordering::Relaxed));
+                let warning = warnings
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                app.update(move |s, tx| {
+                    if s.mic_test_active {
+                        if stopped {
+                            s.mic_test_active = false;
+                            s.mic_test_level = 0.0;
+                        } else {
+                            s.mic_test_level = level_from_dbfs(db);
+                            if let Some(warning) = warning {
+                                s.mic_test_error = Some(short_mic_test_error(&warning));
+                            }
+                        }
+                    }
+                    tx.instant();
+                });
+                if stopped {
+                    break;
+                }
+            });
     }
 
     pub fn toggle_volume_panel(&mut self, user_id: &str) {
@@ -1736,6 +1860,7 @@ impl UiState {
         if self.page != Page::Settings {
             return;
         }
+        self.stop_mic_test();
         self.page = Page::Main;
         self.main_error = None;
         self.restart_polling();
@@ -1863,6 +1988,7 @@ impl UiState {
             && !self.is_closing()
             && self.joining_channel_id.is_none()
             && self.session.is_none()
+            && !self.mic_test_active
     }
 
     pub fn update_blocked_in_voice(&self) -> bool {
@@ -1905,6 +2031,15 @@ impl UiState {
 
     pub fn is_closing(&self) -> bool {
         self.close_flow.is_closing()
+    }
+}
+
+/// 测音启动错误归一为简短标签。
+pub fn short_mic_test_error(text: &str) -> String {
+    if text.contains("输出设备不可用") {
+        "输出设备不可用".to_string()
+    } else {
+        short_warning(text)
     }
 }
 
@@ -2246,6 +2381,25 @@ mod tests {
         assert!(s.snapshot.is_none());
         assert_eq!(s.identity_error.as_deref(), Some("本机身份已失效"));
         assert!(s.menu.is_none() && s.modal.is_none());
+    }
+
+    #[test]
+    fn mic_test_stops_when_leaving_settings_and_cannot_start_in_voice() {
+        let mut s = main_state();
+        s.page = Page::Settings;
+        s.mic_test_active = true;
+        s.mic_test_level = 0.5;
+        s.mic_test_error = Some("麦克风不可用".into());
+        s.back_to_main();
+        assert!(!s.mic_test_active);
+        assert_eq!(s.mic_test_level, 0.0);
+        assert!(s.mic_test_error.is_none());
+
+        let mut s = main_state();
+        s.page = Page::Settings;
+        s.toggle_join_for_test("c1");
+        s.start_mic_test();
+        assert!(!s.mic_test_active, "语音中不得启动测音");
     }
 
     #[test]
