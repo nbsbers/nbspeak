@@ -33,6 +33,9 @@ fn main() {
     let tooling = args.iter().any(|arg| {
         matches!(arg.as_str(), "--snap" | "--tree" | "--script")
     });
+    if !tooling {
+        nbspeak_client::update::spawn_startup_cleanup();
+    }
     let spec = AppSpec {
         scenes: SCENES,
         ..AppSpec::new("nbspeak", (420.0, 640.0), UiState::default, ui::view)

@@ -150,6 +150,9 @@ pub fn spawn_check_and_update(app: AppHandle<UiState>) {
         .name("nbspeak updater".to_string())
         .spawn(move || {
             if let Err(message) = run_update(&app) {
+                if let Ok(exe) = std::env::current_exe() {
+                    cleanup_after_attempt(&exe);
+                }
                 post_event(&app, UpdateEvent::Failed(message));
             }
         });
@@ -165,23 +168,139 @@ fn post_event(app: &AppHandle<UiState>, event: UpdateEvent) {
     });
 }
 
+fn is_cargo_target_dir(dest: &Path) -> bool {
+    matches!(
+        (
+            dest.file_name().and_then(|n| n.to_str()),
+            dest.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
+        ),
+        (Some("debug" | "release"), Some("target"))
+    )
+}
+
 fn install_target() -> Result<std::path::PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
     let dest = exe
         .parent()
         .ok_or_else(|| "无法定位程序所在目录".to_string())?
         .to_path_buf();
-    let in_cargo_target = matches!(
-        (
-            dest.file_name().and_then(|n| n.to_str()),
-            dest.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str())
-        ),
-        (Some("debug" | "release"), Some("target"))
-    );
-    if in_cargo_target {
+    if is_cargo_target_dir(&dest) {
         return Err("开发构建不支持一键更新，请使用发布包运行".to_string());
     }
     Ok(exe)
+}
+
+fn is_inside_dir(path: &Path, root: &Path) -> bool {
+    let root_parts: Vec<String> = root
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let path_parts: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    path_parts.len() >= root_parts.len()
+        && root_parts
+            .iter()
+            .zip(path_parts.iter())
+            .all(|(a, b)| a == b)
+}
+
+/// 应用更新临时目录放在 `%LOCALAPPDATA%\nbspeak\updates`，不放在用户解压目录旁边。
+fn app_updates_dir_for_root(root: &Path) -> Option<std::path::PathBuf> {
+    let dir = crate::identity_store::default_app_dir().join("updates");
+    (!is_inside_dir(&dir, root)).then_some(dir)
+}
+
+fn cleanup_candidates(root: &Path, app_updates: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let (Some(parent), Some(name)) = (
+        root.parent(),
+        root.file_name().and_then(|n| n.to_str()),
+    ) {
+        // 旧版本默认更新目录（与解压目录同级）。
+        let legacy_updates = parent.join(format!(".{name}-updates"));
+        if let Some(dir) = app_updates {
+            if !out.contains(&dir.to_path_buf()) {
+                out.push(dir.to_path_buf());
+            }
+        }
+        out.push(legacy_updates);
+        let lowered = name.to_lowercase();
+        let exact = [
+            format!(".{lowered}.staged"),
+            format!(".{lowered}.stage-receipt.json"),
+            format!(".{lowered}.stage.lock"),
+        ];
+        let prefixes = [
+            format!(".{lowered}.old-"),
+            format!(".{lowered}.failed-"),
+            format!(".{lowered}.staging-"),
+            format!(".{lowered}.ready-"),
+            format!(".{lowered}.repair-"),
+        ];
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name().to_string_lossy().to_string();
+                let lower = file_name.to_lowercase();
+                if exact.iter().any(|e| lower == *e)
+                    || prefixes.iter().any(|p| lower.starts_with(p))
+                {
+                    out.push(entry.path());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cleanup_update_temp_once(root: &Path, app_updates: Option<&Path>) -> bool {
+    let paths = cleanup_candidates(root, app_updates);
+    for path in &paths {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    paths
+        .iter()
+        .all(|path| std::fs::symlink_metadata(path).is_err())
+}
+
+fn cleanup_after_attempt(exe: &Path) {
+    let Some(root) = exe.parent() else {
+        return;
+    };
+    let app_updates = app_updates_dir_for_root(root);
+    let _ = cleanup_update_temp_once(root, app_updates.as_deref());
+}
+
+/// 启动时清理上次一键更新遗留的临时目录/助手/锁文件。
+/// 失败（例如更新助手尚未退出）时在后台重试一段时间，不阻塞界面启动。
+pub fn spawn_startup_cleanup() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(root) = exe.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    if is_cargo_target_dir(&root) {
+        return;
+    }
+    let app_updates = app_updates_dir_for_root(&root);
+    let _ = thread::Builder::new()
+        .name("nbspeak update cleanup".to_string())
+        .spawn(move || {
+            for _ in 0..80 {
+                if cleanup_update_temp_once(&root, app_updates.as_deref()) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        });
 }
 
 fn build_platform(exe: &Path, base_url: &str) -> Result<Arc<dyn Platform>, String> {
@@ -192,6 +311,9 @@ fn build_platform(exe: &Path, base_url: &str) -> Result<Arc<dyn Platform>, Strin
     cfg.auto_install_on_ready = false;
     cfg.install_on_quit = false;
     cfg.resume_downloads = true;
+    if let Some(root) = exe.parent() {
+        cfg.updates_dir = app_updates_dir_for_root(root);
+    }
     cfg.initial_delay = Duration::from_secs(3600);
     cfg.check_interval = Duration::from_secs(3600);
     cfg.trust = TrustPolicy {
@@ -219,6 +341,7 @@ fn run_update(app: &AppHandle<UiState>) -> Result<(), String> {
     let platform = build_platform(&exe, &base_url)?;
     match platform.check()? {
         None | Some(Target::Installed(_)) => {
+            cleanup_after_attempt(&exe);
             post_event(
                 app,
                 UpdateEvent::UpToDate {
@@ -227,9 +350,12 @@ fn run_update(app: &AppHandle<UiState>) -> Result<(), String> {
             );
             Ok(())
         }
-        Some(Target::External { version, .. }) => Err(format!(
-            "服务器返回了需要手动安装的更新（v{version}），当前安装方式不支持自动替换"
-        )),
+        Some(Target::External { version, .. }) => {
+            cleanup_after_attempt(&exe);
+            Err(format!(
+                "服务器返回了需要手动安装的更新（v{version}），当前安装方式不支持自动替换"
+            ))
+        }
         Some(Target::Restart(version)) => {
             post_event(
                 app,
@@ -363,5 +489,59 @@ mod tests {
     #[test]
     fn version_banner_matches_rune_update_format() {
         assert_eq!(version_banner(), format!("nbspeak {CLIENT_VERSION} (stable)"));
+    }
+
+    #[test]
+    fn startup_cleanup_removes_update_temp_artifacts_and_keeps_app() {
+        let base = std::env::temp_dir().join(format!(
+            "nbspeak-update-cleanup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("nbspeak");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("nbspeak-client.exe"), b"exe").unwrap();
+        let sibling_updates = base.join(".nbspeak-updates");
+        std::fs::create_dir_all(sibling_updates.join("ready-1")).unwrap();
+        std::fs::write(sibling_updates.join("apply.log"), b"log").unwrap();
+        for name in [
+            ".nbspeak.old-123",
+            ".nbspeak.ready-abc-1-1",
+            ".nbspeak.staging-1-1",
+            ".nbspeak.failed-1",
+            ".nbspeak.repair-1-1",
+            ".nbspeak.staged",
+        ] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+        }
+        std::fs::write(base.join(".nbspeak.stage-receipt.json"), b"{}").unwrap();
+        std::fs::write(base.join(".nbspeak.stage.lock"), b"").unwrap();
+        let app_updates = base.join("appdata").join("updates");
+        std::fs::create_dir_all(&app_updates).unwrap();
+        std::fs::write(app_updates.join("apply.log"), b"log").unwrap();
+        let unrelated = base.join("keep.txt");
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        assert!(
+            cleanup_update_temp_once(&root, Some(&app_updates)),
+            "一次清理后不应仍有残留"
+        );
+        assert!(root.join("nbspeak-client.exe").is_file(), "安装目录必须保留");
+        assert!(unrelated.is_file(), "不相关文件必须保留");
+        assert!(!sibling_updates.exists());
+        assert!(!app_updates.exists());
+        for name in [
+            ".nbspeak.old-123",
+            ".nbspeak.ready-abc-1-1",
+            ".nbspeak.staging-1-1",
+            ".nbspeak.failed-1",
+            ".nbspeak.repair-1-1",
+            ".nbspeak.staged",
+            ".nbspeak.stage-receipt.json",
+            ".nbspeak.stage.lock",
+        ] {
+            assert!(!base.join(name).exists(), "{name} 应被清理");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

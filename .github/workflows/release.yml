@@ -120,7 +120,7 @@ jobs:
         run: |
           $v = "${{ needs.verify-version.outputs.version }}"
           New-Item -ItemType Directory -Force dist | Out-Null
-          rune bundle -p nbspeak-client --name nbspeak --id com.nbspeak.client --format win-dir,win-zip `
+          rune bundle -p nbspeak-client --name nbspeak --id com.nbspeak.client --format win-dir `
             --resource "crates/nbspeak-client/resources/gigaedge/bin/giga-edge-enhance.dll:giga-edge-enhance.dll" `
             --resource "crates/nbspeak-client/resources/gigaedge/bin/onnxruntime.dll:onnxruntime.dll" `
             --resource "crates/nbspeak-client/resources/gigaedge/bin/onnxruntime_providers_shared.dll:onnxruntime_providers_shared.dll" `
@@ -128,7 +128,16 @@ jobs:
             --resource "target/release/gigaedge_shim.dll:gigaedge_shim.dll" `
             --resource "crates/nbspeak-client/resources/gigaedge/models:models" `
             --resource "crates/nbspeak-client/resources/gigaedge/LICENSE.txt:LICENSE.txt"
-          Copy-Item "target/bundle/nbspeak-client-windows-x86_64.zip" "dist/nbspeak-client-v$v-windows-x64.zip"
+          # 便携包：资产名带版本与平台（便于校验/缓存/反馈版本），包内使用友好的 nbspeak 顶层目录
+          $src = "target/bundle/nbspeak-client-windows-x86_64"
+          $stageRoot = "target/portable-stage"
+          Remove-Item -Recurse -Force $stageRoot -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$stageRoot" | Out-Null
+          Copy-Item -Recurse $src "$stageRoot\nbspeak"
+          $zip = "dist/nbspeak-v$v-windows-x64-portable.zip"
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+          Compress-Archive -Path "$stageRoot\nbspeak" -DestinationPath $zip -CompressionLevel Optimal
+          Remove-Item -Recurse -Force $stageRoot
           Get-ChildItem dist | Select-Object Name, Length
 
       - name: 生成更新包与签名清单
@@ -278,7 +287,7 @@ jobs:
           set -euo pipefail
           ls -la dist
           shopt -s nullglob
-          files=(dist/nbspeak-client-v*-windows-x64.zip dist/*.tar.zst dist/*.rnpatch dist/latest.json)
+          files=(dist/nbspeak-v*-windows-x64-portable.zip dist/*.tar.zst dist/*.rnpatch dist/latest.json)
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "nbspeak-client ${{ needs.verify-version.outputs.version }}" \
