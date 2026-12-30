@@ -24,8 +24,15 @@ jobs:
       - name: 安装 Rust 工具链（按 rust-toolchain.toml）
         run: rustup show
 
+      - name: 计算依赖缓存键
+        id: deps-cache-key
+        shell: pwsh
+        run: ./scripts/dependency-cache-key.ps1
+
       - uses: Swatinem/rust-cache@v2
         with:
+          key: deps-${{ steps.deps-cache-key.outputs.value }}
+          add-rust-environment-hash-key: false
           cache-on-failure: true
 
       - name: 测试
@@ -57,8 +64,15 @@ jobs:
       - name: 安装 Rust 工具链（按 rust-toolchain.toml）
         run: rustup show
 
+      - name: 计算依赖缓存键
+        id: deps-cache-key
+        shell: pwsh
+        run: ./scripts/dependency-cache-key.ps1
+
       - uses: Swatinem/rust-cache@v2
         with:
+          key: deps-${{ steps.deps-cache-key.outputs.value }}
+          add-rust-environment-hash-key: false
           cache-on-failure: true
 
       - name: 下载 GigaEdge 资源（含 SHA256 校验）
