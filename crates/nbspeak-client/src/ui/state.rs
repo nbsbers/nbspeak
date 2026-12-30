@@ -878,10 +878,16 @@ impl UiState {
     }
 
     pub fn submit_add_domain_create(&mut self) {
-        let Some(ModalState::AddDomain { name, submitting, error, .. }) = &mut self.modal else {
+        let Some(ModalState::AddDomain {
+            name,
+            invite,
+            submitting,
+            error,
+        }) = &mut self.modal
+        else {
             return;
         };
-        if *submitting {
+        if *submitting || !invite.text.trim().is_empty() {
             return;
         }
         let trimmed = match validate_domain_name(&name.text) {
@@ -907,10 +913,16 @@ impl UiState {
     }
 
     pub fn submit_add_domain_join(&mut self) {
-        let Some(ModalState::AddDomain { invite, submitting, error, .. }) = &mut self.modal else {
+        let Some(ModalState::AddDomain {
+            name,
+            invite,
+            submitting,
+            error,
+        }) = &mut self.modal
+        else {
             return;
         };
-        if *submitting {
+        if *submitting || !name.text.trim().is_empty() {
             return;
         }
         let trimmed = invite.text.trim().to_string();

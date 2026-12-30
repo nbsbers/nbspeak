@@ -736,21 +736,39 @@ pub(crate) fn build_modal(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
             error,
             submitting,
         } => {
+            let name_filled = !name.text.trim().is_empty();
+            let invite_filled = !invite.text.trim().is_empty();
+            let name_disabled = invite_filled || *submitting;
+            let invite_disabled = name_filled || *submitting;
             let name_input = TextInput::new(name)
                 .label("域名")
+                .placeholder("输入域名")
                 .width(None)
+                .disabled(name_disabled)
                 .on_edit(|s: &mut UiState| match &mut s.modal {
                     Some(ModalState::AddDomain { name, .. }) => name,
                     _ => unreachable!(),
+                })
+                .on_change(|s: &mut UiState, _| {
+                    if let Some(ModalState::AddDomain { error, .. }) = &mut s.modal {
+                        *error = None;
+                    }
                 })
                 .build(k)
                 .key("modal-domain-name");
             let invite_input = TextInput::new(invite)
                 .label("邀请码")
+                .placeholder("输入邀请码")
                 .width(None)
+                .disabled(invite_disabled)
                 .on_edit(|s: &mut UiState| match &mut s.modal {
                     Some(ModalState::AddDomain { invite, .. }) => invite,
                     _ => unreachable!(),
+                })
+                .on_change(|s: &mut UiState, _| {
+                    if let Some(ModalState::AddDomain { error, .. }) = &mut s.modal {
+                        *error = None;
+                    }
                 })
                 .build(k)
                 .key("modal-invite-code");
@@ -758,8 +776,24 @@ pub(crate) fn build_modal(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                 .key("modal-add-domain-body")
                 .w_full()
                 .gap(8.0)
-                .child(name_input)
-                .child(invite_input);
+                .child(
+                    col()
+                        .key("modal-domain-name-field")
+                        .w_full()
+                        .gap(4.0)
+                        .disabled(name_disabled)
+                        .child(text("域名").font(k.ty.small_medium).color(c.text_muted))
+                        .child(name_input),
+                )
+                .child(
+                    col()
+                        .key("modal-invite-code-field")
+                        .w_full()
+                        .gap(4.0)
+                        .disabled(invite_disabled)
+                        .child(text("邀请码").font(k.ty.small_medium).color(c.text_muted))
+                        .child(invite_input),
+                );
             if let Some(err) = error {
                 content = content.child(text(err.clone()).font(k.ty.small).color(c.danger.fg));
             }
@@ -778,7 +812,7 @@ pub(crate) fn build_modal(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                 .child(
                     Button::new("加入")
                         .variant(ButtonVariant::Neutral)
-                        .disabled(*submitting)
+                        .disabled(*submitting || name_filled)
                         .on_press(|s: &mut UiState| s.submit_add_domain_join())
                         .build(k)
                         .key("modal-domain-join"),
@@ -786,7 +820,7 @@ pub(crate) fn build_modal(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
                 .child(
                     Button::new("创建")
                         .variant(ButtonVariant::Submit)
-                        .disabled(*submitting)
+                        .disabled(*submitting || invite_filled)
                         .on_press(|s: &mut UiState| s.submit_add_domain_create())
                         .build(k)
                         .key("modal-domain-create"),
@@ -1511,6 +1545,48 @@ mod tests {
         click(&mut rt, "open-settings");
         assert_eq!(rt.state.page, Page::Settings);
         assert!(has_key(&rt, "settings-page"));
+    }
+
+    #[test]
+    fn add_domain_modal_has_labels_and_mutually_exclusive_fields_and_buttons() {
+        let mut rt = runtime_scene("home-empty");
+        click(&mut rt, "add-domain-btn");
+        let tree = a11y_text(&rt);
+        for needle in ["域名", "邀请码", "输入域名", "输入邀请码"] {
+            assert!(tree.contains(needle), "创建/加入域弹层缺少提示 {needle}: {tree}");
+        }
+        // 空表单：两个输入框和两个按钮均可用
+        assert!(!find_el(&rt, "modal-domain-name").disabled);
+        assert!(!find_el(&rt, "modal-invite-code").disabled);
+        assert!(!find_el(&rt, "modal-domain-join").disabled);
+        assert!(!find_el(&rt, "modal-domain-create").disabled);
+
+        // 输入域名：禁用邀请码输入框与加入按钮，保留创建按钮
+        rt.update(|s, _| {
+            if let Some(ModalState::AddDomain { name, .. }) = &mut s.modal {
+                *name = rune::TextEdit::new("开黑基地");
+            }
+        });
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(!find_el(&rt, "modal-domain-name").disabled);
+        assert!(find_el(&rt, "modal-invite-code").disabled);
+        assert!(find_el(&rt, "modal-domain-join").disabled);
+        assert!(!find_el(&rt, "modal-domain-create").disabled);
+
+        // 反之输入邀请码：禁用域名输入框与创建按钮，保留加入按钮
+        rt.update(|s, _| {
+            if let Some(ModalState::AddDomain { name, invite, .. }) = &mut s.modal {
+                *name = rune::TextEdit::new("");
+                *invite = rune::TextEdit::new("INV8K2");
+            }
+        });
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(find_el(&rt, "modal-domain-name").disabled);
+        assert!(!find_el(&rt, "modal-invite-code").disabled);
+        assert!(!find_el(&rt, "modal-domain-join").disabled);
+        assert!(find_el(&rt, "modal-domain-create").disabled);
     }
 
     #[test]
