@@ -20,7 +20,7 @@
 
 ### Requirement: 高亮当前说话成员
 
-客户端 MUST 统一依据 LiveKit 服务端 `ActiveSpeakersChanged` 报告的当前频道活跃说话人集合高亮成员（包括本机与远端成员），集合中移除该成员或其离开频道后 MUST 取消高亮。未加入的频道 MUST NOT 显示正在说话提示或高亮。
+客户端 MUST 统一依据 LiveKit 服务端 `ActiveSpeakersChanged` 报告的当前频道活跃说话人集合高亮成员（包括本机与远端成员），集合中移除该成员或其离开频道后 MUST 取消高亮。说话高亮只改变成员行边框为绿色，不改变整行底色，也不显示省略号等额外文字提示。未加入的频道 MUST NOT 显示正在说话提示或高亮。
 
 #### Scenario: 成员说话时高亮
 - **WHEN** 当前频道远端成员“阿强”被 LiveKit 报告为活跃说话人

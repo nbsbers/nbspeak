@@ -538,14 +538,6 @@ fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
                 .fill(c.bg_accent),
         );
     }
-    if speaking {
-        content = content.child(
-            text("…")
-                .key(format!("member-speaking-{}", m.identity))
-                .font(k.ty.small_medium)
-                .color(c.success.fg),
-        );
-    }
     if m.muted {
         content = content.child(muted_member_icon(
             k,
@@ -572,7 +564,7 @@ fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
         .gap(4.0)
         .radius(k.radius.sm)
         .border(1.0, if speaking { c.success.fg } else { c.border_base })
-        .fill(if speaking { c.success.bg } else { c.layer_02 })
+        .fill(c.layer_02)
         .help(if speaking { "正在说话" } else { "成员" })
         .child(content);
 
@@ -1032,7 +1024,6 @@ mod tests {
             assert!(tree.contains(needle), "主页面缺少 {needle}: {tree}");
         }
         // 未加入频道不显示实时说话/静音状态与成员音量入口
-        assert!(!has_key(&rt, "member-speaking-u2"));
         assert!(!has_key(&rt, "member-muted-u3"));
         assert!(!has_key(&rt, "member-volume-btn-u2"));
         assert!(!tree.contains("说话中"));
@@ -1281,12 +1272,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&prefs_root);
         state.set_prefs_root(prefs_root.clone());
         let mut rt = runtime(state);
-        // 说话高亮来自快照活跃说话人集合
-        assert!(has_key(&rt, "member-speaking-u2"));
+        // 说话高亮来自快照活跃说话人集合：仅边框变绿，底色不变且无省略号提示
+        assert!(!has_key(&rt, "member-speaking-u2"));
         assert!(!has_key(&rt, "member-speaking-u1"));
-        let speaking_fill = find_el(&rt, "member-u2").fill;
-        let idle_fill = find_el(&rt, "member-u3").fill;
-        assert_ne!(speaking_fill, idle_fill);
+        let speaking = find_el(&rt, "member-u2");
+        let idle = find_el(&rt, "member-u3");
+        assert_ne!(speaking.border_color, idle.border_color, "说话成员边框应高亮");
+        assert_eq!(speaking.fill, idle.fill, "说话成员不改变整行底色");
         // 本机“我”、静音标记
         assert!(has_key(&rt, "member-me-u1"));
         assert!(has_key(&rt, "member-muted-u3"));
