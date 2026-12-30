@@ -2,16 +2,19 @@
 
 ## Why
 
-当前客户端每次加入都要手填昵称，服务端每次签发随机成员身份且允许任意房间名，无法稳定回答“谁是谁”，也缺少类似 Discord 的域与语音频道组织方式。需要补上设备身份与域/频道模型，同时让权限体系和后续账号体系可以平滑扩展，而不提前实现未来的邮箱验证码或复杂角色功能。
+当前客户端每次加入都要手填昵称，服务端每次签发随机成员身份且允许任意房间名，无法稳定回答“谁是谁”，也缺少类似 Discord 的域与语音频道组织方式。需要补上设备身份与域/频道模型，同时把主界面做成 Discord 风格的双栏常驻页面、支持频道内成员单独调音量，并让权限体系和后续账号体系可以平滑扩展，而不提前实现未来的邮箱验证码或复杂角色功能。
 
 ## What Changes
 
-- 新增设备身份：首次使用设置昵称，服务端创建稳定 `user_id` 并签发设备凭证；之后客户端保存凭证，加入房间时以 Bearer 凭证鉴权，昵称由服务端用户资料提供。
+- 新增设备身份：首次使用设置昵称，服务端创建稳定 `user_id` 并签发设备凭证；之后客户端保存凭证，加入频道时以 Bearer 凭证鉴权，昵称由服务端用户资料提供。
 - **BREAKING**：`POST /token` 改为必须携带 `Authorization: Bearer <token>` 且请求体只接 `{ "channel_id": "..." }`，不再兼容旧版 `{ "room", "nickname" }` 匿名请求。
 - 新增域（类似 Discord 服务器）与语音频道体系：用户可创建域、通过邀请码加入域、在已加入的域中查看频道并进入语音；域主可创建、改名、删除语音频道。
 - 引入集中式权限判断层，当前只有 `owner` / `member` 两类角色，权限按 `ViewDomain`、`JoinVoice`、`ManageChannels`、`ManageDomain` 校验，为后续自定义角色和频道级权限留出扩展点。
-- 语音频道使用不可变 `channel_id` 作为 LiveKit 房间名；频道在线成员直接复用 LiveKit RoomService 查询，不在服务端自建在线状态。
-- 客户端改为身份设置页、域/频道主页和房间页三段流程；离开房间返回原域的频道列表，身份失效（401）时清理本机凭证并提示重新设置。
+- 客户端主页面改为双栏常驻页面：左侧窄栏显示一列域头像（域首字母大写），右侧展示当前域全部语音频道及所有频道内成员；双击频道即加入语音且停留在当前主页面，不跳转新页面。
+- 主页面右侧底部提供高控制栏：显示自己的昵称、基于 LiveKit 的连接质量，以及带图标的整体音量滑块（喇叭）、本机静音键（麦克风）和离开按钮（退出图标）。
+- 新增设置页：可修改昵称、调节麦克风噪声门限并查看本机电平、手动检查更新、重置本机身份；打开设置页不中断当前语音会话，返回主页面保留当前域和频道状态。
+- 支持“我对某个成员”的单独音量调节（0%–200%，默认 100%，仅影响该成员的全部音频），按 `user_id` 保存在客户端本地，切换频道和重启后保留；整体输出音量作用于全部远端混音，混音削波规则保持不变。
+- 语音频道使用不可变 `channel_id` 作为 LiveKit 房间名；频道在线成员直接复用 LiveKit RoomService 查询，连接质量直接复用 LiveKit `ConnectionQuality`，不在服务端或客户端自建在线/质量状态。
 - 服务端新增 SQLite 持久化（SQLx + 纯 SQL 迁移）、`DATA_DIR` 配置和轻量限流；部署增加 `/var/lib/nbspeak/data` 可写卷。
 - 仅为后续邮箱验证码/账密体系预留可扩展性：`users` 保留可空 `email`/`email_verified_at`/`username`/`password_hash` 列，凭证统一存于 `auth_tokens` 表；本次不实现验证码表、邮件发送、邮箱接口或邮箱 UI。
 
@@ -19,17 +22,20 @@
 
 ### New Capabilities
 
-- `identity/device-identity`: 设备身份的创建、保存、查询、撤销与鉴权，以及稳定 `user_id` 和可扩展凭证模型。
-- `voice/domain-channels`: 域、邀请码成员关系、语音频道管理、集中式权限校验和基于 LiveKit 的频道在线成员展示。
+- `identity/device-identity`: 设备身份的创建、保存、查询、修改昵称、撤销与鉴权，以及稳定 `user_id` 和可扩展凭证模型。
+- `voice/domain-channels`: 域、邀请码成员关系、语音频道管理、集中式权限校验和基于 LiveKit 的频道在线成员展示；包含客户端双栏域/频道主页。
+- `client/settings`: 设置页的进入与返回、昵称修改、麦克风门限与电平、手动检查更新、本机身份重置。
 
 ### Modified Capabilities
 
 - `voice/token-issuance`: `/token` 改为 Bearer 身份鉴权与 `channel_id` 授权签发，移除匿名加入和每次随机身份。
-- `voice/room-session`: 加入页改为身份设置与域/频道浏览流程，离开房间返回原域频道页，增加身份失效和频道级错误处理。
+- `voice/room-session`: 单页常驻主界面的身份路由、双击加入频道、底部控制栏、静音/离开/重连与连接质量展示。
+- `voice/playback-mixing`: 新增主页面整体输出音量控制与按 `user_id` 本地持久化的成员单独音量，并保持混音/削波契约。
+- `voice/mic-transmission`: 电平表、噪声门限与降噪/麦克风提示迁移到设置页/主页面提示区，行为保持不变。
 
 ## Impact
 
 - 服务端：`crates/nbspeak-server` 新增 SQLx/SQLite、迁移文件、身份/权限/域/频道模块与 HTTP 路由；`config.rs` 增加 `DATA_DIR`；启动时执行数据库迁移。
-- 客户端：`crates/nbspeak-client` 调整 `ui` 状态与页面、`session/token_client.rs`、`session/runner.rs`、新增本机凭证存储模块，并更新 UI 场景与测试。
+- 客户端：`crates/nbspeak-client` 调整 `ui` 为身份设置页 + 双栏主页面 + 设置页（移除独立房间页），调整 `session/token_client.rs`、`session/runner.rs`、`session/snapshot.rs`、播放混音器与 `playback_link.rs`（成员/整体增益、连接质量）、新增本机凭证/设置存储模块，并更新 UI 场景与测试。
 - 部署：`deploy/nbspeak-server.container` 增加可写数据卷；阿里云主机需同步四元组配置并创建数据目录。
-- 规格与测试：新增 `identity/device-identity`、`voice/domain-channels` 规格，更新 `voice/token-issuance`、`voice/room-session`；旧版客户端将无法再调用 `/token`。
+- 规格与测试：新增 `identity/device-identity`、`voice/domain-channels`、`client/settings` 规格，更新 `voice/token-issuance`、`voice/room-session`、`voice/playback-mixing`、`voice/mic-transmission`；旧版客户端将无法再调用 `/token`。

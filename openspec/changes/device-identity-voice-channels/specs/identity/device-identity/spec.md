@@ -32,7 +32,7 @@
 
 ### Requirement: 撤销当前凭证并重置本机身份
 
-服务端 SHALL 提供 `DELETE /identity/me`，要求携带 `Authorization: Bearer <token>`，成功时 MUST 撤销当前请求使用的凭证并返回 HTTP 200 与 `{ "ok": true }`；撤销后该凭证 MUST 无法再通过 `/identity/me` 或 `/token` 认证。客户端“重置本机身份”SHALL 先尽力调用该接口撤销旧凭证，再清除本机保存的凭证与用户资料，并回到身份设置状态。
+服务端 SHALL 提供 `DELETE /identity/me`，要求携带 `Authorization: Bearer <token>`，成功时 MUST 撤销当前请求使用的凭证并返回 HTTP 200 与 `{ "ok": true }`；撤销后该凭证 MUST 无法再通过 `/identity/me` 或 `/token` 认证。客户端设置页的“重置本机身份”SHALL 先尽力调用该接口撤销旧凭证，再清除本机保存的凭证与用户资料，并回到身份设置状态。
 
 #### Scenario: 撤销后凭证立即失效
 - **WHEN** 客户端先调用 `DELETE /identity/me` 撤销凭证，再使用同一凭证请求 `GET /identity/me`
@@ -41,6 +41,18 @@
 #### Scenario: 重置本机身份后重新创建
 - **WHEN** 用户点击“重置本机身份”后输入新昵称完成注册
 - **THEN** 本机旧的 `user_id`、昵称与凭证被替换，新注册返回新的 `user_id` 与可用凭证
+
+### Requirement: 修改当前用户昵称
+
+服务端 SHALL 提供需 Bearer 鉴权的 `PATCH /identity/me`，接收 JSON `{ "nickname": string }`。昵称去除首尾空白后 MUST 为 1 至 24 个 Unicode 标量；合法时 MUST 更新当前用户昵称并返回 HTTP 200 与 `{ "user_id": string, "nickname": string }`，且 `user_id` 保持不变；非法昵称或请求体返回 HTTP 400 且不修改资料，缺少或无效凭证返回 HTTP 401。修改后 `GET /identity/me` 与后续 `/token` 使用的昵称 MUST 为新昵称。
+
+#### Scenario: 修改昵称保持 user_id 不变
+- **WHEN** 已认证用户向 `PATCH /identity/me` 提交 `{ "nickname": " 新昵称 " }`
+- **THEN** 服务端返回 HTTP 200，`user_id` 与之前相同、`nickname` 为 `新昵称`，之后 `GET /identity/me` 与新签发令牌的显示名称均为新昵称
+
+#### Scenario: 非法昵称或未认证被拒绝
+- **WHEN** 请求昵称为空白、超过 24 个字符，或缺少有效 Bearer 凭证
+- **THEN** 服务端返回 HTTP 400 或 401 且包含 `error` 字段，原昵称保持不变
 
 ### Requirement: 客户端保存并复用本机身份
 

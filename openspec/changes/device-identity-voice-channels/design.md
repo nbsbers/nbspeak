@@ -5,8 +5,9 @@
 当前状态与约束（动机见 `proposal.md`）：
 
 - 服务端只有无状态的 `/token` 与更新分发路由，没有数据库和用户资料；客户端每次加入填写昵称，服务端每次生成随机 LiveKit identity。
-- 客户端与服务端都是 Rust；服务端使用 axum + 当前线程 Tokio runtime；客户端使用 Rune 窗口 + 独立会话线程 + HTTP 客户端。
-- 现有需求：不兼容旧版客户端；权限体系要可扩展；LiveKit 已经提供的在线状态、重连、静音、说话高亮、房间生命周期等能力直接复用；只为邮箱验证码/账密体系保留扩展性，不提前建表或接口。
+- 客户端与服务端都是 Rust；服务端使用 axum + 当前线程 Tokio runtime；客户端使用 Rune 窗口 + 独立会话线程 + HTTP 客户端，窗口尺寸 420×640。
+- 现有需求：不兼容旧版客户端；权限体系要可扩展；LiveKit 已提供的在线状态、重连、静音、说话高亮、连接质量、房间生命周期等能力直接复用；只为邮箱验证码/账密体系保留扩展性，不提前建表或接口。
+- 交互要求：主页面是双栏常驻页面，加入语音后不跳转新页面；设置页负责昵称、麦克风门限与更新；成员单独音量是“我对这个人的设置”，保存在客户端并在换频道/重启后保留。
 - 客户端更新为手动一键更新，客户端与服务端版本独立；本次是不兼容 API 变更，服务端与新版客户端必须配套发布。
 
 ## Goals / Non-Goals
@@ -15,14 +16,18 @@
 
 - 用设备身份建立稳定 `user_id` 与昵称，所有后续登录方式共用同一用户标识和不透明凭证协议。
 - 提供域、邀请码成员关系、语音频道管理、集中式权限校验和 LiveKit 在线成员展示。
+- 客户端提供身份设置页、双栏主页面与设置页；双栏主页面持续展示域、频道、成员与底部控制栏，语音会话不切换页面。
+- 提供设置页：修改昵称、调节麦克风噪声门限与查看电平、手动检查更新、重置本机身份。
+- 支持按 `user_id` 的本地成员音量（0%–200%，跨频道/重启保留）与整体输出音量（0%–100%）。
 - SQLite 持久化采用 SQLx + 纯 SQL 迁移，启动自动迁移、失败快速退出。
-- 把权限规则、鉴权凭证解析和客户端凭证存储做成可扩展边界，后续加自定义角色、频道权限、账号密码或邮箱验证码时不需要重写房间与频道主流程。
+- 把权限规则、鉴权凭证解析、客户端凭证/偏好存储做成可扩展边界，后续加自定义角色、频道权限、账号密码或邮箱验证码时不需要重写房间与频道主流程。
 
 **Non-Goals:**
 
 - 不实现邮箱验证码、邮件发送、邮箱输入 UI、账号密码注册登录；不创建未来验证码表或占位接口。
 - 不实现自定义角色、频道级权限覆盖、踢人/禁言/成员列表、退域、转让域主、删除域、文字频道、好友、频道拖拽排序。
-- 不自建在线状态表、WebSocket 控制面、房间生命周期管理；这些复用 LiveKit。
+- 不自建在线状态表、WebSocket 控制面、房间生命周期管理或连接质量测量；分别复用 LiveKit RoomService / `ConnectionQuality` / 房间生命周期。
+- 不把成员音量设置同步到服务端；不跨设备同步本机偏好。
 - 不支持旧版客户端；不做 HTTP→HTTPS 升级（仍未备案/无域名）。
 
 ## Decisions
@@ -126,6 +131,23 @@ HTTP Authorization: Bearer <raw_token>
 - 所有受保护路由统一从请求头提取 Bearer，缺失/无效/禁用返回 401；不回显原始 token 或哈希。
 - `user_id` 用 UUID v4；原始凭证只出现在注册响应中一次，DB 只存哈希；日志不打印 Authorization、请求体中的凭证或邀请码之外的敏感内容。
 - 错误状态约定：400 非法 JSON/字段校验；401 未认证/凭证无效；403 已认证但无权限；404 目标不存在或不可见；409 唯一约束冲突（重复频道名）；429 限流；500 内部错误（不回显细节）。
+- `PATCH /identity/me {nickname}`：校验 1–24 Unicode 标量，更新 `users.nickname` 与 `updated_at`，返回 `{user_id, nickname}`；`user_id` 不变；后续 `/identity/me` 与 `/token` 使用新昵称。昵称同时用于 LiveKit token `name` 与客户端显示。
+- 接口清单：
+
+```text
+POST   /identity/register   {nickname} -> {user_id,nickname,token}
+GET    /identity/me                    -> {user_id,nickname}
+PATCH  /identity/me         {nickname} -> {user_id,nickname}
+DELETE /identity/me                    -> {ok:true}
+GET    /domains                        -> {domains:[{domain_id,name,role,is_owner}]}
+POST   /domains             {name}     -> {domain_id,name,role,is_owner,invite_code}
+POST   /domains/join        {invite_code} -> {domain_id,name,role,is_owner}
+GET    /domains/{id}                   -> 域详情（owner 含 invite_code；channels 含 participants）
+POST   /domains/{id}/channels {name}   -> 频道信息
+PATCH  /channels/{id}       {name}     -> 频道信息
+DELETE /channels/{id}                  -> {ok:true}
+POST   /token               {channel_id} -> {url,token}
+```
 
 ### 4. 集中式权限模型
 
@@ -169,39 +191,145 @@ fn require_domain_permission(db, user_id, domain_id, permission) -> Result<Domai
 - 频道：创建/改名/删除均先通过 `require_domain_permission(..., ManageChannels)`；创建时在同一事务里计算 `MAX(position)+1` 并插入；唯一约束冲突映射为 409；改名只更新 `name`、保持 `channel_id`；删除先删数据库行，再 best-effort 调用 LiveKit `RoomClient::delete_room(channel_id)` 断开在线成员，LiveKit 失败不影响删除结果。
 - 不存在/不可见资源统一返回 404，无权限返回 403。
 
-### 6. LiveKit 复用与在线成员
+### 6. LiveKit 复用、在线成员与连接质量
 
 - 直接复用 `livekit-api` 默认 feature 中的 `RoomClient::with_api_key(host, api_key, api_secret)`；将 `LIVEKIT_URL` 的 `ws://` 前缀转为 `http://`、`wss://` 转为 `https://` 后作为 RoomService 地址。`LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` 只在服务端使用，仍不输出日志。
 - 频道 `channel_id` 即 LiveKit room 名：进入频道时 LiveKit 在首个参与者加入时自动创建房间，最后一人离开后按 LiveKit 默认超时回收；服务端不调用 `create_room`，不保存房间状态。
 - `GET /domains/{domain_id}`：先查频道列表，随后用 `RoomClient::list_rooms(channel_ids)` 找出活跃房间，再对活跃房间调用 `list_participants` 获取 `identity`（即 `user_id`）与 `name`（即昵称）。LiveKit 调用设置短超时（约 2 秒），任何失败都降级为对应频道空参与者列表，不让域详情失败。
-- 频道被删除时 `delete_room(channel_id)` 为 best-effort；当前在线成员会被断开，客户端回到域频道页并显示原因。
-- 客户端的静音、说话高亮、重连、播放/采集与房间清理逻辑保持不变，只改加入凭据与目标房间来源。
+- 频道被删除时 `delete_room(channel_id)` 为 best-effort；当前在线成员会被断开，客户端清除当前频道语音状态并在主页面显示原因。
+- 连接质量直接复用 LiveKit：客户端从 `Room::local_participant().connection_quality()` 读取初始值，并监听 `RoomEvent::ConnectionQualityChanged { participant, quality }` 中本机身份对应事件；把 `ConnectionQuality::{Excellent, Good, Poor, Lost}` 映射为“优秀 / 良好 / 较差 / 中断”，未加入语音显示“未连接”，断线重连时显示“重连中”。不自行计算 RTT/丢包。
+- 客户端本地静音、说话高亮、重连、播放/采集与房间清理逻辑保持不变，只改加入凭据、目标房间来源与界面落点。
 
-### 7. 客户端页面、状态与凭证存储
+### 7. 客户端页面结构：身份设置页、双栏主页、设置页
 
-页面状态从 `Page::{Join, Room}` 扩展为：
+页面状态从 `Page::{Join, Room}` 改为：
 
 ```text
-Page::IdentitySetup   首次启动/身份失效后设置昵称
-Page::Home            域与频道主页
-Page::Room            现有语音房间页
+Page::IdentitySetup   首次启动/身份失效/重置后设置昵称
+Page::Main            双栏主页面（域/频道 + 语音会话共用一个页面）
+Page::Settings        设置页（昵称、麦克风门限、检查更新、重置身份）
 ```
 
-- `UiState` 新增 `identity: IdentityState`、`home: HomeState` 以及当前域/频道显示名；`UiState::default()` 构造“无身份、空主页”状态，保证 `--snap`/单元测试不读取真实系统凭据；真实应用在 `main.rs` 的 `init` 中注入凭证存储并加载本地身份。
-- 本机存储通过 trait 抽象（例如 `IdentityStore::load/save/clear`）：
-  - 凭证保存到 Windows 凭据管理器（通过 `windows-sys` 调用 `CredWriteW`/`CredReadW`/`CredDeleteW`，target 固定如 `nbspeak/device-token`）；或实现 DPAPI 加密文件，但二选一后封装在同一 trait 后。
-  - `user_id`、`nickname` 保存为非敏感资料文件（`%LOCALAPPDATA%\nbspeak\profile.json`）。
-  - 写入顺序为先资料后凭证；加载时两者缺一或解析失败视为无身份并清理残留，避免半状态。
-  - 测试使用内存假实现；日志、错误信息与更新产物中不得出现原始凭证。
-- 首次设置昵称调用 `POST /identity/register`；成功后写入本地并进入 `Home`；提交期间禁用按钮并显示状态，失败显示可读错误可重试。
-- `Home` 加载域列表并选择当前域：显示域列表、创建域、邀请码加入、频道列表与在线成员；owner 额外显示邀请码与创建/改名/删除频道操作。主页使用后台工作线程 + `AppHandle::update` 桥接更新状态，每 3 秒拉取当前域详情；进入 `Room` 或关闭应用时停止定时刷新并立即刷新一次离开后的状态。
-- `Page::Room` 单独保存当前域名与频道名显示在标题中；`RoomSnapshot.room` 仍是 LiveKit room 名（即 `channel_id` UUID），不直接作为 UI 标题显示。
-- `SessionHandle::spawn/try_spawn` 与 `token_client::fetch_token` 改为接收 `credential` 与 `channel_id`，移除 `nickname` 参数；`TokenClientError` 增加 `Unauthorized`（401）以便身份失效分支，403/404 映射为可读的“无权限/频道不存在”类错误。
-- 客户端 HTTP 层统一添加 `Authorization: Bearer <token>`；域/频道请求与 token 请求复用同一后端基址。
-- 身份失效（注册之外的受保护请求收到 401）：清除本地凭证与资料，清空主页/房间状态，进入 `IdentitySetup` 并显示“本机身份已失效”提示；不自动静默重建身份。
-- 场景更新：移除 `join-*`，新增身份设置与主页场景（如 `identity-setup`、`home-empty`、`home-channels`、`home-owner`），保留并适配现有 5 个房间场景；`SCENES` 与 `ui/mod.rs` 测试同步更新。
+不再存在独立房间页；`in_voice` 由 `UiState` 中活动会话与快照派生。`UiState::default()` 构造“无身份、空主页、未加入语音”状态，保证 `--snap`/单测不读取真实系统凭据与本地偏好；真实应用在 `main.rs` 的 `init` 中注入存储并加载身份与音量偏好。
 
-### 8. 部署与配置
+#### 7.1 双栏主页面（420×640）
+
+```text
++--------+----------------------------------------+
+| 域栏   | 当前域：开黑基地        邀请码：XXXX    |
+| (64px) | [新建频道/频道管理（仅域主）]            |
+| [N]    |                                        |
+| [开]   | 语音频道（滚动）                        |
+| [游]   | +------------------------------------+ |
+|        | | 大厅   小明(我) 阿强   [喇叭] 80%  | |
+|        | |        小美 静音                    | |
+|        | | 二队   空                           | |
+|        | +------------------------------------+ |
+|        | [警告/错误/离线原因提示区]              |
+|        | +------------------------------------+ |
+| [+][设置]| 小明        连接质量：优秀             | |
+|        | 喇叭 [======o=========] 100%            | |
+|        | (麦克风图标)        (退出图标)          | |
+|        | +------------------------------------+ |
++--------+----------------------------------------+
+```
+
+- **左侧窄栏**：宽度约 64px；域头像为方形或圆形按钮，文字为域名裁剪后首个 Unicode 字符的大写形式（如 `nbspeak`→`N`、`开黑基地`→`开`），选中域高亮；点击切换当前域。底部提供 `+` 创建/加入域入口（展开内联创建域与邀请码加入表单，无域时右栏也可显示空状态入口）与设置齿轮入口。入口图标使用 `IconButton`/`icon`，不足的内置图标以本地 SVG `Icon` 常量补充，并提供无障碍标签。
+- **右侧频道区**：顶部显示当前域名；域主额外显示邀请码与频道管理操作（新建、改名、删除）。下方列出全部语音频道及每个频道当前全部成员昵称（空频道显示空状态）；已加入频道高亮，其成员列表以 LiveKit 实时快照为准显示本机“我”、静音标记、说话高亮，并为当前频道的每个远端成员提供可展开的喇叭图标音量控件；其他频道成员取最近一次轮询结果。
+- **进入/切换语音**：仅双击频道触发加入，使用 Rune `El::on_double_press`；单击仅选中/不加入。加入成功后停留在本页面；加入中禁用重复双击并显示“加入中…”状态。已在一个频道时双击另一个频道，先离开当前频道释放音频资源，再进入目标频道；双击当前频道为 no-op。失败留在主页面提示原因；401 清除本机身份进入身份设置页。
+- **轮询**：停留在主页面期间每 3 秒调用一次域详情刷新所有频道成员（包括已加入语音时刷新其他频道）；已加入频道的成员/静音/说话状态叠加实时 LiveKit 快照。离开主页面（进入设置页/身份设置页）或关闭应用时停止轮询；返回主页面立即刷新一次。
+- **警告与错误**：降噪不可用、麦克风不可用、输出设备不可用、重连中等警告在右侧提示区显示，可多条共存且去重；离开/最终断开原因也在该区域显示。
+- **底部高控制栏**：固定在右侧底部，始终显示：
+  - 当前用户昵称；
+  - 连接质量：未加入显示“未连接”；已加入显示 LiveKit 映射的“优秀/良好/较差/中断”；重连中显示“重连中”；
+  - 带喇叭图标的整体音量滑块（0%–100%，默认 100%，步长 5%，未加入时也可预设，进入会话时生效）；
+  - 带麦克风图标的静音键（使用 `rune_kit::glyphs::MIC` 或等价图标，静音态有明确视觉变化与无障碍标签；未加入时禁用）；
+  - 带退出图标的离开按钮（未加入时禁用；点击离开频道并保持主页面，清空当前频道高亮，恢复“未连接”）。
+  噪声门限与本机电平移到设置页，不占用底部控制栏。
+
+#### 7.2 设置页
+
+主页面左栏设置入口进入 `Page::Settings`，顶部有“设置”标题与“返回”按钮。打开设置页期间：
+
+- 当前选中的域、主页面状态、语音会话（若在语音中）保持不断开，音频继续播放/采集；主页面轮询暂停，返回主页面时立即刷新。
+- 设置页包含三个区域：
+
+```text
++--------------------------------------+
+| 设置                         [ 返回 ] |
+|                                      |
+| 身份                                  |
+| 昵称 [ 小明                      ]   |
+| [ 保存修改 ]        [ 重置本机身份 ]   |
+|                                      |
+| 麦克风                                |
+| 本机电平                     0%       |
+| [========                          ]  |
+| 噪声门限                       -40 dBFS|
+| [===========o================]        |
+|                                      |
+| 关于与更新                            |
+| 当前版本 v0.1.3                      |
+| [ 检查更新 ]                          |
+| 检查中…/已是最新/更新失败原因          |
++--------------------------------------+
+```
+
+1. **身份（昵称修改与重置）**
+   - 昵称输入框预填当前昵称；保存前校验 trim 后 1–24 Unicode 标量，非法只在字段下显示错误且不发请求。
+   - 合法时调用 `PATCH /identity/me`（Bearer），保存期间按钮禁用显示“保存中…”；成功更新本地 `profile.json`、`UiState`/底部控制栏/本机成员显示名。若正在语音中，同时发送 `SessionCommand::SetLocalName(String)`，会话线程调用 LiveKit `LocalParticipant::set_name` 更新当前房间显示名并刷新本机快照；远端通过 `ParticipantNameChanged` 同步。失败留页显示可读错误；401 清除身份回到 `IdentitySetup`。
+   - “重置本机身份”必须二次确认：确认后先离开当前语音会话（若有）释放音频设备，再 best-effort 调用 `DELETE /identity/me` 撤销凭证，清空本地凭证/资料/主页/音量会话状态并进入 `IdentitySetup`；取消不做任何变化。
+2. **麦克风**
+   - 显示本机实时电平表（未加入语音为 0）与噪声门限滑块（-60..-20 dBFS、步长 1、默认 -40、当前值显示）；复用现有 `UiState.threshold` 与 `apply_threshold`（会话中直接写原子量，下一帧生效）；不跨应用重启保留。
+3. **检查更新**
+   - 显示当前 `CLIENT_VERSION` 与手动检查/一键更新按钮和状态；复用现有 `UpdateStatus`/`start_update`/更新流程，复用 `rune-update`；不自动检查。
+   - 允许触发条件：位于设置页且无活动语音会话、未加入中、未关闭中、未在更新；在语音中按钮禁用并显示“请先离开语音频道再更新”；失败显示可读原因可重试；更新完成后按既有逻辑重启应用。
+   - 旧加入页底部的版本/更新区块移除，统一放到设置页。
+
+#### 7.3 客户端场景与测试
+
+- 移除 `join-*` 与 `room-*` 场景，新增：
+  - `identity-setup`
+  - `home-empty`
+  - `home-channels`
+  - `home-owner`
+  - `home-in-voice`
+  - `home-speaking`
+  - `home-muted`
+  - `home-denoise-warn`
+  - `home-reconnecting`
+  - `settings-default`
+- UI 测试覆盖双栏布局、域首字母头像、双击加入、底部控制栏各状态与禁用态、频道高亮、成员列表/音量控件、设置页昵称/门限/更新/重置、401 路径；`SCENES` 与 `ui/mod.rs` 测试同步更新。
+
+### 8. 客户端凭证、本地偏好与音频控制
+
+#### 8.1 本机凭证与本地偏好存储
+
+- 凭证通过 trait 抽象（`IdentityStore::load/save/clear`），Windows 实现使用凭据管理器 `CredWriteW`/`CredReadW`/`CredDeleteW`（target 固定 `nbspeak/device-token`），或等价 DPAPI 加密文件；测试用内存假实现，不触碰真实系统凭据。
+- 非敏感资料保存在 `%LOCALAPPDATA%\nbspeak\profile.json`（`user_id`、`nickname`）；写入顺序先资料后凭证，加载时两者缺一或损坏按无身份清理残留。
+- 成员音量偏好保存在 `%LOCALAPPDATA%\nbspeak\audio_prefs.json`（`{ "member_volumes": { "<user_id>": 80, ... } }`），只保存在客户端，不上传服务端；变更即写（临时文件+替换或安全覆盖），损坏/缺失时忽略并默认 100；切换频道、重启应用后保留。成员音量控件显示在已加入频道的远端成员行，点击喇叭图标展开滑块（0%–200%、步长 10%）。
+- 日志、错误与更新产物中不得出现原始凭证；音量偏好不含敏感信息。
+
+#### 8.2 音频增益与混音
+
+- `Mixer<K>` 的每路源从 `VecDeque<f32>` 扩展为 `{ samples: VecDeque<f32>, gain: f32 }`，并增加 `master_gain: f32`（默认 1.0）；提供 `set_source_gain`（clamp 0.0..=2.0）、`set_master_gain`（clamp 0.0..=1.0）。
+- `mix_into`：每路弹出采样乘以该路 `gain` 后求和，再乘以 `master_gain`，最后 `clamp(-1.0, 1.0)`；保持现有有界缓冲/静音填充行为与削波不变量。
+- `PlaybackLink` 维护按 `user_id` 的成员增益表：`subscribe_reader` 新建源时立即应用该 identity 当前增益；`set_member_volume(identity, volume)` 更新该 identity 的所有轨道源；重连/新音轨自动继承；退出/清空时清理会话内状态。UI 在启动会话时把本地 `audio_prefs` 中的成员音量传给会话/播放链路，后续改动通过 `SessionCommand::SetMemberVolume` 下发。
+- 整体音量：`UiState.master_volume` 默认 100（会话内有效，新语音会话恢复 100%），通过 `SessionCommand::SetMasterVolume` 下发到 `Mixer.master_gain`；未加入语音时可在底部预设，进入会话时应用；不影响本机麦克风链路。
+- `SessionCommand` 增加 `SetMasterVolume`、`SetMemberVolume { user_id, volume }`、`SetLocalName(String)`；`SessionHandle` 暴露对应方法并在会话循环中处理（房间连接前后均需处理音量/静音命令）。
+- 测试：`Mixer` 单源增益、多源独立增益、master 增益、200% 削波不爆音；`PlaybackLink` 按 identity 多轨、重连继承、离开清理；本地偏好存储读写/损坏回退；麦克风发送不受播放音量影响。
+
+#### 8.3 连接质量数据流
+
+- 客户端快照增加 `ConnectionQuality { Unknown, Excellent, Good, Poor, Lost }`（映射 LiveKit 同名枚举）。
+- 会话线程连接后从 `room.local_participant().connection_quality()` 初始化；`handle_live_event` 处理 `RoomEvent::ConnectionQualityChanged { participant, quality }`，当 identity 等于本机 identity 时更新 `SessionState` 并推送快照事件；重连状态由现有 `ConnectionState::Reconnecting` 派生。
+- UI 底部控制栏：
+  - 无活动会话 → “未连接”；
+  - 重连中 → “重连中”；
+  - 否则显示映射等级（优秀/良好/较差/中断）。
+- 不新增网络探测线程或服务端接口。
+
+### 9. 部署与配置
 
 - 服务端新增 `DATA_DIR` 配置，开发默认值为当前工作目录下的 `data`；生产在 `/etc/nbspeak/server.env` 设置 `DATA_DIR=/var/lib/nbspeak/data`。
 - `deploy/nbspeak-server.container` 增加 `Volume=/var/lib/nbspeak/data:/var/lib/nbspeak/data`（可读写）；host 上创建 `/var/lib/nbspeak/data`。
@@ -209,7 +337,7 @@ Page::Room            现有语音房间页
 - SQLite 数据文件（含 WAL/SHM）位于 `/var/lib/nbspeak/data`，需要纳入备份；部署服务端镜像前先备份数据库文件。
 - 本次不升级客户端更新地址或 HTTPS；服务端仍监听现有 HTTP 地址/端口，客户端仍内置相同服务地址。
 
-### 9. 限流与安全
+### 10. 限流与安全
 
 - 服务端加入简单的进程内按 IP 限流（固定窗口或滑动窗口 Map，定期清理过期条目），配置默认值集中定义并允许测试覆盖；获取直连 peer IP 时使用 `axum::extract::ConnectInfo<SocketAddr>` 并在 `serve_on` 使用 `into_make_service_with_connect_info`。
 - 默认建议：`POST /identity/register` 10 次/分钟/IP，`POST /domains/join` 20 次/分钟/IP，`POST /token` 120 次/分钟/IP；超限返回 429 `{"error": "请求过于频繁"}`，不产生副作用。
@@ -219,16 +347,17 @@ Page::Room            现有语音房间页
 
 - **[旧客户端断代]** 服务端上线新 `/token` 后旧版 0.1.2 客户端立即无法加入 → 发布时同步部署服务端与客户端 `0.1.3`，先在封闭测试通知更新，不设计兼容分支。
 - **[HTTP 明文凭证]** 未备案/无 HTTPS 前 Bearer 凭证和邀请码可能在链路被窃听 → 仅小范围测试使用、限流、凭证只存哈希、支持重置撤销；后续 HTTPS 变更不改客户端/服务端协议。
-- **[LiveKit 在线查询失败或延迟]** LiveKit 不可用或响应慢会影响域详情延迟 → RoomService 调用 2 秒超时并降级为空参与者列表，域详情始终返回频道；客户端刷新失败仅显示错误不清空页面。
+- **[LiveKit 在线查询失败或延迟]** LiveKit 不可用或响应慢会影响域详情延迟 → RoomService 调用 2 秒超时并降级为空参与者列表，域详情始终返回频道；主页面每 3 秒轮询的请求量对当前小圈子足够，失败显示错误不清空页面。
 - **[同 identity 重复进房]** LiveKit identity = `user_id`，同一用户两个窗口同时进入同一频道会互相踢掉 → 符合当前单设备使用模型；未来多端同房间再改 per-session identity + metadata。
 - **[频道删除后的旧 JWT]** 已签发的 12 小时 JWT 在频道删除后理论上仍可在 TTL 内重连被 LiveKit 回收前的房间 → 删除时 best-effort `delete_room` 断开在线成员、服务端不再签发新令牌；后续如需更严格可缩短 TTL 或接入 LiveKit 令牌撤销。
 - **[SQLite 单点与备份]** 数据文件损坏会丢失用户/域/频道元数据 → 使用 WAL、事务、只增迁移；部署前备份 `/var/lib/nbspeak/data`，失败启动快速退出避免带病运行。
-- **[客户端凭据半写入]** 凭据管理器与资料文件分开保存可能出现不一致 → 固定写入顺序，加载时任一缺失按无身份处理并清理残留，最坏情况用户重新设置昵称。
+- **[客户端凭据/偏好文件不一致]** 凭据管理器、资料文件与音量偏好文件分别保存可能出现部分缺失或损坏 → 固定写入顺序，加载时任一必需项缺失按无身份清理；音量偏好损坏按默认 100% 处理；最坏情况用户重新设置昵称/成员音量。
+- **[设置页改名时语音中同步失败]** `PATCH /identity/me` 成功但 LiveKit `set_name` 失败 → 保留服务端与本地新昵称，当前房间显示名略滞后至下次进入；记录警告提示用户，不阻断保存。
 - **[进程内限流重启失效]** 重启后计数清零、单实例有效 → 当前单机部署足够；未来多实例/HTTPS 反代时引入共享限流或反向代理限流。
 
 ## Migration Plan
 
 1. 在阿里云主机创建 `/var/lib/nbspeak/data`，更新 `/etc/containers/systemd/nbspeak-server.container` 增加可写卷并 `systemctl daemon-reload`，在 `/etc/nbspeak/server.env` 增加 `DATA_DIR=/var/lib/nbspeak/data`。
-2. 构建并发布新的服务端镜像；启动时自动创建/迁移 SQLite。用 curl 验证注册、查询身份、建域、建频道、Bearer 请求 `/token` 及旧版匿名请求返回 401。
-3. 构建并发布新版客户端（移除旧加入页，新增身份设置/域频道主页），验证首次注册、重启复用身份、创建域/邀请码加入、频道增删改、在线成员刷新、进入/离开语音与 401 重置路径。
+2. 构建并发布新的服务端镜像；启动时自动创建/迁移 SQLite。用 curl 验证注册、查询/修改身份、建域、建频道、Bearer 请求 `/token` 及旧版匿名请求返回 401。
+3. 构建并发布新版客户端（身份设置页 + 双栏主页面 + 设置页），验证首次注册、重启复用身份、创建域/邀请码加入、频道增删改、双栏与首字母头像、双击进入/切换频道且停留主页面、底部控制栏、成员/整体音量与本地持久化、设置页改名/门限/更新/重置、在线成员刷新与 401 重置路径。
 4. 回滚策略：本 change 之前服务端不使用数据库，回滚到旧服务端镜像不会破坏数据目录；但旧客户端与旧服务端需同时回滚。后续迁移升级前先备份 `/var/lib/nbspeak/data`，新增迁移只允许前向兼容。
