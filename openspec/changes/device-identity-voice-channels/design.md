@@ -343,7 +343,7 @@ Page::Settings        设置页（昵称、麦克风门限、检查更新、重�
   - `home-denoise-warn`
   - `home-reconnecting`
   - `settings-default`
-- UI 测试覆盖双栏布局、域首字母头像、三点菜单按角色显示/点击不触发切换或进入/关闭/确认/复制/操作更新、双击加入、底部控制栏各状态与禁用态、蜂窝信号条数量与颜色、麦克风图标内部填充比例、频道高亮、成员列表/音量控件、本机说话即时高亮、未加入频道不显示说话/静音实时状态、设置页昵称/门限/更新/重置、401 路径；`SCENES` 与 `ui/mod.rs` 测试同步更新。
+- UI 测试覆盖双栏布局、域首字母头像、三点菜单按角色显示/点击不触发切换或进入/关闭/确认/复制/操作更新、双击加入、底部控制栏各状态与禁用态、蜂窝信号条数量与颜色、麦克风图标内部填充比例、频道高亮、成员列表/音量控件、说话高亮统一来自 LiveKit 活跃说话人集合、未加入频道不显示说话/静音实时状态、设置页昵称/门限/更新/重置、401 路径；`SCENES` 与 `ui/mod.rs` 测试同步更新。
 
 ### 8. 客户端凭证、本地偏好与音频控制
 
@@ -373,16 +373,12 @@ Page::Settings        设置页（昵称、麦克风门限、检查更新、重�
   - 否则按 LiveKit 等级映射：优秀 4 格绿色、良好 3 格青绿色、较差 2 格橙色、中断 1 格红色，并带对应无障碍标签/悬浮提示。
 - 不新增网络探测线程或服务端接口。
 
-#### 8.4 本机说话状态与低延迟高亮
+#### 8.4 说话提示与本机电平数据流
 
-- 远端成员说话继续使用 LiveKit `RoomEvent::ActiveSpeakersChanged` 更新 `RoomState.speakers`（服务端检测，客户端不重造 VAD）。
-- 本机成员不等待服务端回声：复用麦克风处理管线的门限结果作为本机说话状态。`MicProcessor::process_beat` 在每拍（20ms）返回/写入 `local_speaking`：未静音且 `GateDecision::Pass`（包含 300ms 保持期）为 true；`muted`、门限静音 `GateDecision::Silence`、降级重置或停止时为 false。`MicWorkerConfig` 新增共享 `Arc<AtomicBool>`（`speaking`），由工作线程每拍写入。
-- `SessionHandle` 持有同一 `local_speaking` 原子量并在 20Hz `meter_tick` 读取；`RoomState`/快照增加本机说话来源，快照构造时：
-  - 本机 `Member.speaking` 取本地 `local_speaking`（不因服务端 `ActiveSpeakersChanged` 中本机身份而抖动/延迟）；
-  - 远端 `Member.speaking` 取 `speakers` 集合。
-- `SetMuted` 命令到达时立即写 `local_speaking = false` 并推送快照；麦克风停止/释放时清零。界面下一次刷新（20Hz 快照，≤100ms 内）即可显示/取消本机高亮，不依赖 `ActiveSpeakersChanged` 往返。
-- 未加入频道只保存轮询成员昵称，不产生说话/静音状态字段，不显示说话高亮或静音标记；只有当前已加入频道的成员列表消费实时快照状态。
-- 测试：`MicProcessor` 达标立即 true、保持期 true、静音/静音帧/停止 false；`SessionState` 本机用本地状态、远端用服务端集合；界面未加入频道成员不出现 speaking 标记；静音点击立即清除本机高亮。
+- 说话提示统一来自 LiveKit：当前频道所有成员（含本机与远端）的 `speaking` 都由 `RoomEvent::ActiveSpeakersChanged` 更新 `RoomState.speakers` 后计算，不增加本地说话检测、不改造服务端延迟，也不为未加入频道生成实时语音状态。
+- 本机电平显示使用麦克风处理管线已经写入的本地 `meter_db` 原子量（每 20ms 拍更新），经现有 20Hz `meter_tick` 推送快照为 `UiState.level`，用于底部控制栏与设置页的麦克风图标内部填充；不依赖 LiveKit 服务端音量事件，因此本地电平无服务端延迟。未加入语音或静音时填充为 0。
+- 未加入频道成员只来自域详情轮询，只显示昵称，不显示说话高亮或静音标记；当前已加入频道成员列表才消费实时快照状态。
+- 测试：本机成员说话高亮只随 `ActiveSpeakersChanged` 集合变化；麦克风图标填充随本地 `meter_db`/`level` 变化，不依赖服务端事件；未加入频道成员不出现 speaking/静音标记。
 
 ### 9. 部署与配置
 
