@@ -34,6 +34,14 @@ impl TokenClientError {
 pub struct ConnectInfo {
     pub url: String,
     pub token: String,
+    /// P2P 屏幕共享使用的 STUN 服务器地址列表（不含 TURN/凭据）。
+    pub ice_servers: Vec<IceServerConfig>,
+}
+
+/// 一组 ICE 服务器地址；客户端只保留 STUN 地址。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IceServerConfig {
+    pub urls: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -42,9 +50,22 @@ struct TokenRequestBody<'a> {
 }
 
 #[derive(Debug, Deserialize)]
+struct IceServerBody {
+    #[serde(default)]
+    urls: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct TokenResponseBody {
     url: String,
     token: String,
+    #[serde(default)]
+    ice_servers: Vec<IceServerBody>,
+}
+
+fn is_stun_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("stun:") || lower.starts_with("stuns:")
 }
 
 /// 请求连接信息：`POST <token_base>/token`，Bearer 凭证，body `{channel_id}`。
@@ -104,9 +125,23 @@ pub async fn fetch_token(
             "token 服务响应缺少 token 字段".to_string(),
         ));
     }
+    let ice_servers = body
+        .ice_servers
+        .into_iter()
+        .filter_map(|server| {
+            let urls: Vec<String> = server
+                .urls
+                .into_iter()
+                .map(|url| url.trim().to_string())
+                .filter(|url| !url.is_empty() && is_stun_url(url))
+                .collect();
+            (!urls.is_empty()).then_some(IceServerConfig { urls })
+        })
+        .collect();
     Ok(ConnectInfo {
         url: body.url,
         token: body.token,
+        ice_servers,
     })
 }
 
@@ -164,6 +199,7 @@ mod tests {
             .expect("必须成功");
         assert_eq!(info.url, "ws://192.168.1.20:7880");
         assert_eq!(info.token, "aaa.bbb.ccc");
+        assert!(info.ice_servers.is_empty(), "旧响应缺少 ice_servers 时为空列表");
         let req = rx.recv().unwrap();
         assert!(req.contains("Bearer device-token-123"), "请求必须携带 Bearer：{req}");
         assert!(req.contains("\"channel_id\""), "请求体必须使用 channel_id：{req}");
@@ -213,6 +249,40 @@ mod tests {
             fetch_token(&base, "c", "t").await.unwrap_err(),
             TokenClientError::InvalidResponse(ref m) if m.contains("url")
         ));
+    }
+
+    #[tokio::test]
+    async fn parses_stun_servers_and_ignores_turn_and_credentials() {
+        let body = r#"{"url":"ws://127.0.0.1:7880","token":"a.b.c","ice_servers":[{"urls":["stun:stun.example.com:3478","stun:1.2.3.4:3478"],"username":"u","password":"p"},{"urls":["turn:turn.example.com:3478"]},{"urls":["  "]}],"extra":1}"#;
+        let base = spawn_json_server("HTTP/1.1 200 OK", body);
+        let info = fetch_token(&base, "c", "t").await.expect("必须成功");
+        assert_eq!(
+            info.ice_servers,
+            vec![IceServerConfig {
+                urls: vec![
+                    "stun:stun.example.com:3478".to_string(),
+                    "stun:1.2.3.4:3478".to_string()
+                ]
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_ice_servers_are_invalid_response() {
+        for body in [
+            r#"{"url":"ws://x","token":"t","ice_servers":"bad"}"#,
+            r#"{"url":"ws://x","token":"t","ice_servers":[{"urls":"not-array"}]}"#,
+            r#"{"url":"ws://x","token":"t","ice_servers":[{"urls":[1]}]}"#,
+        ] {
+            let base = spawn_json_server("HTTP/1.1 200 OK", body);
+            assert!(
+                matches!(
+                    fetch_token(&base, "c", "t").await.unwrap_err(),
+                    TokenClientError::InvalidResponse(_)
+                ),
+                "畸形 ice_servers 必须报 InvalidResponse：{body}"
+            );
+        }
     }
 
     #[tokio::test]

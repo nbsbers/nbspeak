@@ -30,6 +30,7 @@ pub(crate) fn spawn_session_bridge(events: Receiver<SessionEvent>, app: AppHandl
                 Ok(event) => {
                     app.update(move |s, tx| {
                         let ended = s.apply_session_event(event);
+                        s.sync_share_window(tx);
                         if ended && s.close_flow.on_session_ended() {
                             tx.close_window();
                         }
@@ -42,6 +43,7 @@ pub(crate) fn spawn_session_bridge(events: Receiver<SessionEvent>, app: AppHandl
                             let ended = s.apply_session_event(SessionEvent::Ended(
                                 EndReason::Disconnected("会话已结束".to_string()),
                             ));
+                            s.sync_share_window(tx);
                             if ended && s.close_flow.on_session_ended() {
                                 tx.close_window();
                             }

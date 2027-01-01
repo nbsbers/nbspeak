@@ -12,7 +12,11 @@ use rune::{Cx, El};
 
 use crate::api::{ChannelDetail, DomainDetail, DomainSummary, MemberInfo};
 use crate::audio::devices::AudioDevice;
+use crate::capture::{ScreenSourceEntry, SourceKind};
 use crate::identity_store::StoredIdentity;
+use crate::session::screen_share::{
+    LocalShareState, ScreenShareSnapshot, ShareInfo, WatchPhase, WatchState,
+};
 use crate::session::snapshot::ConnectionQuality;
 use crate::session::snapshot::ConnectionState;
 
@@ -204,6 +208,150 @@ pub(crate) fn scene_home_reconnecting(s: &mut UiState) {
     );
 }
 
+fn sample_share(stream_id: &str, publisher_id: &str, name: &str) -> ShareInfo {
+    ShareInfo {
+        stream_id: stream_id.into(),
+        publisher_id: publisher_id.into(),
+        publisher_name: name.into(),
+        source_title: "屏幕 1".into(),
+        has_audio: true,
+        started_at_ms: 1,
+    }
+}
+
+/// `home-shares`：已加入频道且有两名远端成员共享，未观看。
+pub(crate) fn scene_home_shares(s: &mut UiState) {
+    *s = joined_state(
+        ConnectionState::Connected,
+        ConnectionQuality::Excellent,
+        false,
+        false,
+        0.0,
+    );
+    s.screen_share = ScreenShareSnapshot {
+        shares: vec![
+            sample_share("s1", "u2", "阿强"),
+            sample_share("s2", "u3", "小美"),
+        ],
+        local_share: None,
+        watch: None,
+    };
+}
+
+/// `home-share-connecting`：正在连接观看共享（视频区显示连接中）。
+pub(crate) fn scene_home_share_connecting(s: &mut UiState) {
+    *s = joined_state(
+        ConnectionState::Connected,
+        ConnectionQuality::Excellent,
+        false,
+        false,
+        0.0,
+    );
+    let share = sample_share("s1", "u2", "阿强");
+    s.screen_share = ScreenShareSnapshot {
+        shares: vec![share.clone()],
+        local_share: None,
+        watch: Some(WatchState {
+            stream_id: share.stream_id.clone(),
+            publisher_id: share.publisher_id.clone(),
+            publisher_name: share.publisher_name.clone(),
+            phase: WatchPhase::Connecting,
+            system_audio_available: true,
+        }),
+    };
+    s.share_window_expanded = true;
+}
+
+/// `home-watching`：正在观看共享（扩展直播页布局）。
+pub(crate) fn scene_home_watching(s: &mut UiState) {
+    *s = joined_state(
+        ConnectionState::Connected,
+        ConnectionQuality::Excellent,
+        false,
+        false,
+        0.0,
+    );
+    let share = sample_share("s1", "u2", "阿强");
+    s.screen_share = ScreenShareSnapshot {
+        shares: vec![share.clone()],
+        local_share: None,
+        watch: Some(WatchState {
+            stream_id: share.stream_id.clone(),
+            publisher_id: share.publisher_id.clone(),
+            publisher_name: share.publisher_name.clone(),
+            phase: WatchPhase::Connected,
+            system_audio_available: false,
+        }),
+    };
+    s.share_window_expanded = true;
+}
+
+/// `home-share-failed`：观看失败恢复默认窗口，共享条目显示失败与重试。
+pub(crate) fn scene_home_share_failed(s: &mut UiState) {
+    *s = joined_state(
+        ConnectionState::Connected,
+        ConnectionQuality::Excellent,
+        false,
+        false,
+        0.0,
+    );
+    s.screen_share = ScreenShareSnapshot {
+        shares: vec![sample_share("s1", "u2", "阿强")],
+        local_share: None,
+        watch: None,
+    };
+    s.share_failed_stream = Some("s1".into());
+    s.share_failed_message = Some("连接失败".into());
+}
+
+/// `home-sharing`：本机正在共享屏幕且系统声音不可用。
+pub(crate) fn scene_home_sharing(s: &mut UiState) {
+    *s = joined_state(
+        ConnectionState::Connected,
+        ConnectionQuality::Excellent,
+        false,
+        false,
+        0.0,
+    );
+    s.screen_share = ScreenShareSnapshot {
+        shares: vec![],
+        local_share: Some(LocalShareState {
+            stream_id: "s-local".into(),
+            source_title: "显示器 1".into(),
+            has_audio: false,
+            system_audio_available: false,
+            started_at_ms: 1,
+        }),
+        watch: None,
+    };
+}
+
+/// `home-share-picker`：已打开共享来源选择器。
+pub(crate) fn scene_home_share_picker(s: &mut UiState) {
+    *s = joined_state(
+        ConnectionState::Connected,
+        ConnectionQuality::Excellent,
+        false,
+        false,
+        0.0,
+    );
+    s.open_share_picker();
+    s.apply_share_sources_result(Ok(vec![
+        ScreenSourceEntry {
+            id: "display:1".into(),
+            title: "显示器 1".into(),
+            kind: SourceKind::Monitor,
+            handle: None,
+        },
+        ScreenSourceEntry {
+            id: "window:42".into(),
+            title: "游戏窗口".into(),
+            kind: SourceKind::Window,
+            handle: Some(42),
+        },
+    ]));
+}
+
 /// `settings-default`：设置页默认状态。
 pub(crate) fn scene_settings_default(s: &mut UiState) {
     let mut s2 = base_state();
@@ -244,6 +392,12 @@ pub static SCENES: &[(&str, fn(&mut UiState))] = &[
     ("home-muted", scene_home_muted),
     ("home-denoise-warn", scene_home_denoise_warn),
     ("home-reconnecting", scene_home_reconnecting),
+    ("home-shares", scene_home_shares),
+    ("home-share-connecting", scene_home_share_connecting),
+    ("home-watching", scene_home_watching),
+    ("home-share-failed", scene_home_share_failed),
+    ("home-sharing", scene_home_sharing),
+    ("home-share-picker", scene_home_share_picker),
     ("settings-default", scene_settings_default),
 ];
 

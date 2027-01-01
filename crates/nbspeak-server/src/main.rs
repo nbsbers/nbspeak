@@ -8,6 +8,7 @@ mod identity;
 mod permissions;
 mod presence;
 mod ratelimit;
+mod stun;
 mod token;
 
 fn main() {

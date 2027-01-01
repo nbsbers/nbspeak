@@ -42,8 +42,10 @@ cargo run -p nbspeak-client -- --selfcheck                   # 无窗口依赖�
 | `BIND_ADDR` | `127.0.0.1:8787` | 合法 `SocketAddr` |
 | `DATA_DIR` | `data` | SQLite 数据目录（`nbspeak.db`，自动迁移） |
 | `UPDATE_DIR` | `/var/lib/nbspeak/releases` | 客户端更新清单与产物目录 |
+| `STUN_URLS` | 空 | 逗号分隔的 `stun:主机:端口` 列表，每项必须为合法 `stun:` URL 且含主机与端口；非法时启动失败 |
+| `STUN_BIND_ADDR` | 未设置（不监听） | 可选 UDP `SocketAddr`，设置后在该地址提供 RFC 5389 STUN Binding 服务 |
 
-启动：`cargo run -p nbspeak-server`。非法配置、数据库无法打开或端口被占用以非零状态退出。
+启动：`cargo run -p nbspeak-server`。非法配置、数据库无法打开、HTTP 或 STUN UDP 地址绑定失败以非零状态退出。
 
 ```powershell
 # 注册设备身份 → 200 {"user_id":"...","nickname":"小明","token":"..."}
@@ -69,13 +71,13 @@ curl.exe -X POST "http://127.0.0.1:8787/domains/<domain_id>/channels" -H "Author
 curl.exe -X PATCH "http://127.0.0.1:8787/channels/<channel_id>" -H "Authorization: Bearer <token>" -H "Content-Type: application/json" --data-binary '{"name":"主队"}'
 curl.exe -X DELETE "http://127.0.0.1:8787/channels/<channel_id>" -H "Authorization: Bearer <token>"
 
-# 200 → {"url":"ws://127.0.0.1:7880","token":"<JWT>"}
+# 200 → {"url":"ws://127.0.0.1:7880","token":"<JWT>","ice_servers":[{"urls":["stun:stun.example.com:3478"]}]}（未配置 STUN_URLS 时 ice_servers 为 []）
 curl.exe -X POST "http://127.0.0.1:8787/token" -H "Authorization: Bearer <token>" -H "Content-Type: application/json" --data-binary '{"channel_id":"<channel_id>"}'
 
 # 401（旧版匿名请求）→ {"error":"..."}
 curl.exe -X POST "http://127.0.0.1:8787/token" -H "Content-Type: application/json" --data-binary '{"room":"开黑一队","nickname":"小明"}'
 ```
 
-校验：昵称去首尾空白后 1–24 字符，域名/频道名 1–32 字符（Unicode 标量）；非法 JSON 或缺字段返回 400。令牌 TTL 12 小时，限定 `channel_id` 房间，稳定 `identity = user_id`，显示名来自用户资料，允许发布/订阅音频、禁止发布数据。注册、加入域与令牌接口按 IP 限流。
+校验：昵称去首尾空白后 1–24 字符，域名/频道名 1–32 字符（Unicode 标量）；非法 JSON 或缺字段返回 400。令牌 TTL 12 小时，限定 `channel_id` 房间，稳定 `identity = user_id`，显示名来自用户资料，允许发布/订阅音频、允许发布数据（用于同频道屏幕共享信令）。注册、加入域与令牌接口按 IP 限流。
 
-生产部署：`DATA_DIR=/var/lib/nbspeak/data` 写入 `/etc/nbspeak/server.env`；quadlet 挂载 `/var/lib/nbspeak/data` 可写卷（`deploy/nbspeak-server.container`），首次部署需在主机创建该目录、更新 `/etc/containers/systemd/nbspeak-server.container` 并执行 `systemctl daemon-reload`。
+生产部署：`DATA_DIR=/var/lib/nbspeak/data` 写入 `/etc/nbspeak/server.env`；quadlet 挂载 `/var/lib/nbspeak/data` 可写卷（`deploy/nbspeak-server.container`），首次部署需在主机创建该目录、更新 `/etc/containers/systemd/nbspeak-server.container` 并执行 `systemctl daemon-reload`。对外提供 STUN 时配置 `STUN_URLS`（如 `stun:<服务器公网 IP>:3478`）与 `STUN_BIND_ADDR=0.0.0.0:3478`，并在阿里云安全组放行入方向 UDP 3478（同时确认主机防火墙放行）；`STUN_BIND_ADDR` 未设置时不监听 UDP。

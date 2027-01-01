@@ -24,6 +24,7 @@ use crate::identity::{
 };
 use crate::permissions::{AuthzError, Permission, domain_for_channel, require_domain_permission};
 use crate::ratelimit::{RateLimiter, RateLimits};
+use crate::stun;
 use crate::token::{self, TokenRequest};
 
 type ApiResponse = (StatusCode, Json<Value>);
@@ -548,7 +549,11 @@ async fn token_handler(
     match token::issue_token(&state.cfg, &user.user_id, &user.nickname, &channel_id) {
         Ok(resp) => (
             StatusCode::OK,
-            Json(json!({ "url": resp.url, "token": resp.token })),
+            Json(json!({
+                "url": resp.url,
+                "token": resp.token,
+                "ice_servers": resp.ice_servers,
+            })),
         ),
         Err(msg) => error(StatusCode::INTERNAL_SERVER_ERROR, msg),
     }
@@ -562,25 +567,57 @@ pub fn startup_message(cfg: &Config) -> String {
     )
 }
 
+async fn bind_stun_socket(cfg: &Config) -> Result<Option<tokio::net::UdpSocket>, String> {
+    match cfg.stun_bind_addr {
+        Some(addr) => {
+            let socket = tokio::net::UdpSocket::bind(addr)
+                .await
+                .map_err(|e| format!("绑定 STUN UDP {addr} 失败：{e}"))?;
+            Ok(Some(socket))
+        }
+        None => Ok(None),
+    }
+}
+
+fn spawn_stun(socket: tokio::net::UdpSocket) {
+    tokio::spawn(async move {
+        if let Err(e) = stun::serve(socket).await {
+            eprintln!("STUN 服务异常退出：{e}");
+        }
+    });
+}
+
 pub async fn run(cfg: Config) -> Result<(), String> {
     validate_livekit_url(&cfg.livekit_url)?;
     let db = Db::connect(&cfg.data_dir).await?;
+    // 先绑定可选 STUN UDP，再绑定 HTTP；任一绑定失败都不开始监听 HTTP。
+    let stun_socket = bind_stun_socket(&cfg).await?;
     let addr: SocketAddr = cfg.bind_addr;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("绑定 {addr} 失败：{e}"))?;
-    serve_on(listener, cfg, db).await
-}
-
-pub async fn serve_on(
-    listener: tokio::net::TcpListener,
-    cfg: Config,
-    db: Db,
-) -> Result<(), String> {
-    serve_on_with_limits(listener, cfg, db, RateLimits::default()).await
+    if let Some(socket) = stun_socket {
+        spawn_stun(socket);
+    }
+    serve_on_listener(listener, cfg, db, RateLimits::default()).await
 }
 
 pub async fn serve_on_with_limits(
+    listener: tokio::net::TcpListener,
+    cfg: Config,
+    db: Db,
+    limits: RateLimits,
+) -> Result<(), String> {
+    if cfg.stun_bind_addr.is_some() {
+        let socket = bind_stun_socket(&cfg).await?;
+        if let Some(socket) = socket {
+            spawn_stun(socket);
+        }
+    }
+    serve_on_listener(listener, cfg, db, limits).await
+}
+
+async fn serve_on_listener(
     listener: tokio::net::TcpListener,
     cfg: Config,
     db: Db,
@@ -609,6 +646,8 @@ pub(crate) mod test_support {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             update_dir: temp_data_dir("updates"),
             data_dir: temp_data_dir("data"),
+            stun_urls: Vec::new(),
+            stun_bind_addr: None,
         }
     }
 
@@ -1162,6 +1201,7 @@ mod tests {
         assert_eq!(status, 200, "body: {text}");
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["url"], "ws://127.0.0.1:1");
+        assert_eq!(v["ice_servers"], json!([]));
         let jwt = v["token"].as_str().unwrap();
         assert_eq!(jwt.split('.').count(), 3);
         // 修改昵称后新令牌显示名变化
@@ -1318,6 +1358,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 404);
+    }
+
+    #[tokio::test]
+    async fn token_response_includes_configured_stun_ice_servers() {
+        let mut cfg = test_cfg();
+        cfg.stun_urls = vec![
+            "stun:stun.example.com:3478".to_string(),
+            "stun:1.2.3.4:3478".to_string(),
+        ];
+        let addr = spawn_server(cfg).await;
+        let (_, owner_token) = register(addr, "域主").await;
+        let created = create_domain_via_http(addr, &owner_token, "域").await;
+        let domain_id = created["domain_id"].as_str().unwrap().to_string();
+        let channel = create_channel_via_http(addr, &owner_token, &domain_id, "大厅").await;
+        let channel_id = channel["channel_id"].as_str().unwrap().to_string();
+        let (status, text) = post_json(
+            addr,
+            "/token",
+            Some(&owner_token),
+            &format!(r#"{{"channel_id":"{channel_id}"}}"#),
+        )
+        .await;
+        assert_eq!(status, 200, "body: {text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["url"], "ws://127.0.0.1:1");
+        assert!(v["token"].as_str().unwrap().split('.').count() == 3);
+        assert_eq!(
+            v["ice_servers"],
+            json!([
+                { "urls": ["stun:stun.example.com:3478"] },
+                { "urls": ["stun:1.2.3.4:3478"] }
+            ])
+        );
+        let rendered = v["ice_servers"].to_string().to_lowercase();
+        assert!(!rendered.contains("turn"));
+        assert!(!rendered.contains("credential"));
+        assert!(!rendered.contains("username"));
+    }
+
+    #[tokio::test]
+    async fn occupied_stun_bind_addr_returns_error() {
+        let occupied = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let mut cfg = test_cfg();
+        cfg.stun_bind_addr = Some(addr);
+        let err = run(cfg).await.expect_err("STUN UDP 端口被占用必须报错");
+        assert!(err.contains("STUN"), "错误应说明 STUN 绑定失败：{err}");
+        assert!(err.contains("绑定"), "错误应说明绑定失败：{err}");
     }
 
     #[test]

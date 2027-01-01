@@ -769,6 +769,38 @@ mod tests {
     }
 
     #[test]
+    fn share_source_gain_isolated_and_multiplied_by_master_gain() {
+        let mut m = mixer();
+        m.add_source("share:u2".into());
+        m.add_source("TS1".into());
+        m.push(&"share:u2".into(), &[0.5, 0.5]);
+        m.push(&"TS1".into(), &[0.5, 0.5]);
+        m.set_source_gain(&"share:u2".into(), 0.8);
+        m.set_master_gain(0.5);
+        let mut out = vec![0.0; 2];
+        m.mix_into(&mut out);
+        // (成员 0.5 + 共享 0.5*0.8) * 主音量 0.5 = 0.45
+        assert!((out[0] - 0.45).abs() < 1e-6);
+        // 共享 0% 仅静音共享源，仍消费其缓冲，成员语音不受影响
+        m.set_source_gain(&"share:u2".into(), 0.0);
+        m.push(&"share:u2".into(), &[0.5]);
+        m.push(&"TS1".into(), &[0.5]);
+        let mut out2 = vec![0.0; 1];
+        m.mix_into(&mut out2);
+        assert!((out2[0] - 0.25).abs() < 1e-6);
+        assert_eq!(m.buffered(&"share:u2".into()), Some(0));
+        // 共享 200% 走同一软限幅路径，不回绕
+        m.set_master_gain(1.0);
+        m.set_source_gain(&"share:u2".into(), 2.0);
+        m.push(&"share:u2".into(), &[0.8, -0.8]);
+        m.push(&"TS1".into(), &[0.0, 0.0]);
+        let mut out3 = vec![0.0; 2];
+        m.mix_into(&mut out3);
+        assert!(out3[0] > 0.99 && out3[0] < 1.0);
+        assert!(out3[1] < -0.99 && out3[1] > -1.0);
+    }
+
+    #[test]
     fn two_hundred_percent_gain_is_soft_limited_without_wrapping() {
         let mut m = mixer();
         m.add_source("a".into());

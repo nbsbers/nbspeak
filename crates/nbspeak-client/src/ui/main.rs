@@ -1,19 +1,21 @@
 //! 双栏主页面：左栏域导航、右栏频道/成员/提示区、底部控制栏、三点菜单与弹层。
 
-use rune::{Cx, El, ScrollSpec, col, el, row, text};
+use rune::{Cx, El, ScrollSpec, SurfaceFit, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, Dialog, IconButton, IconButtonVariant, Kit, KitCx, Menu, MenuItem,
-    Slider, TextInput,
+    Slider, Switch, TextInput,
 };
 
 use crate::api::ChannelDetail;
+use crate::session::screen_share::WatchPhase;
 use crate::session::snapshot::Member;
 use crate::ui::icons::{
-    DOTS, EXIT, HEADPHONES, PLUS, SETTINGS, SPEAKER, display_level, level_bar, mic_state_icon,
-    muted_member_icon, signal_bars,
+    APP_WINDOW, CLOSE, DOTS, EXIT, HEADPHONES, MAXIMIZE, MINIMIZE, MONITOR, MUTE, PLUS, RETRY,
+    SCREEN_SHARE, SETTINGS, SPEAKER, display_level, level_bar, mic_state_icon, muted_member_icon,
+    signal_bars,
 };
 use crate::ui::state::{
-    ConfirmAction, ModalState, UiState, domain_avatar_char,
+    ConfirmAction, ModalState, SHARE_SIDEBAR_WIDTH, UiState, domain_avatar_char,
 };
 
 pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
@@ -22,16 +24,35 @@ pub(crate) fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let mut layer: Vec<El> = Vec::new();
 
     let rail = build_rail(s, &k);
-    let right = build_right(s, &k, &mut layer);
-    let page = row()
-        .key("main-page")
-        .w_full()
-        .h_full()
-        .fill(c.bg_base)
-        .child(rail)
-        .child(right);
+    let share_view = s.is_share_view();
+    let right = build_right(
+        s,
+        &k,
+        &mut layer,
+        share_view.then_some(SHARE_SIDEBAR_WIDTH),
+    );
+    let page = if share_view {
+        let stage = build_share_stage(s, &k);
+        row()
+            .key("main-page")
+            .w_full()
+            .h_full()
+            .fill(c.bg_base)
+            .child(rail)
+            .child(stage)
+            .child(right)
+    } else {
+        row()
+            .key("main-page")
+            .w_full()
+            .h_full()
+            .fill(c.bg_base)
+            .child(rail)
+            .child(right)
+    };
 
     build_modal(s, &k, &mut layer);
+    build_share_picker(s, &k, &mut layer);
 
     rune_kit::root(page, layer)
 }
@@ -102,7 +123,12 @@ fn build_rail(s: &UiState, k: &Kit) -> El {
     rail.child(add).child(settings)
 }
 
-fn build_right(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
+fn build_right(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    fixed_width: Option<f32>,
+) -> El {
     let c = &k.c;
     let mut content = col()
         .key("main-content")
@@ -243,6 +269,15 @@ fn build_right(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 })),
         );
     }
+    if let Some(notice) = &s.share_notice {
+        notices = notices.child(
+            text(notice.clone())
+                .key("share-notice")
+                .font(k.ty.small_medium)
+                .color(c.warning.fg)
+                .wrap(),
+        );
+    }
     if s.show_copied() {
         notices = notices.child(
             text("已复制")
@@ -255,13 +290,18 @@ fn build_right(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     // 底部高控制栏
     let footer = build_footer(s, k);
-    col()
+    let mut right = col()
         .key("main-right")
-        .grow(1.0)
         .h_full()
         .min_w(0.0)
         .child(content)
-        .child(footer)
+        .child(footer);
+    if let Some(width) = fixed_width {
+        right = right.w(width).min_w(width).max_w(width);
+    } else {
+        right = right.grow(1.0);
+    }
+    right
 }
 
 fn domain_menu_trigger(
@@ -501,10 +541,179 @@ fn channel_card(
         .fill(if joined { c.layer_03 } else { c.layer_02 })
         .on_double_press(move |s: &mut UiState| s.join_channel(&id_double))
         .child(header);
+    if joined {
+        if let Some(shares) = build_channel_shares(s, k) {
+            card = card.child(shares);
+        }
+    }
     if !realtime_members.is_empty() {
         card = card.child(members_col);
     }
     card
+}
+
+fn build_channel_shares(s: &UiState, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let has_local = s.screen_share.local_share.is_some();
+    let has_remote = !s.screen_share.shares.is_empty();
+    if !has_local && !has_remote {
+        return None;
+    }
+    let mut list = col().key("share-list").w_full().gap(4.0);
+    if let Some(local) = &s.screen_share.local_share {
+        let mut row_content = row()
+            .key("share-local-item")
+            .grow(1.0)
+            .center_y()
+            .gap(6.0)
+            .child(rune::icon(&SCREEN_SHARE, 16.0).color(c.text_base))
+            .child(
+                text(if s.nickname.is_empty() {
+                    "我".to_string()
+                } else {
+                    s.nickname.clone()
+                })
+                .key("share-local-name")
+                .font(k.ty.small_medium)
+                .color(c.text_base)
+                .grow(1.0)
+                .truncate(),
+            );
+        if !local.system_audio_available {
+            row_content = row_content.child(
+                text("系统声音不可用")
+                    .key("share-local-audio-unavailable")
+                    .font(k.ty.small)
+                    .color(c.warning.fg),
+            );
+        }
+        row_content = row_content.child(
+            text("共享中")
+                .key("share-local-status")
+                .font(k.ty.small)
+                .color(c.success.fg),
+        );
+        list = list.child(
+            row()
+                .key("share-local")
+                .w_full()
+                .px(6.0)
+                .py(4.0)
+                .radius(k.radius.sm)
+                .border(1.0, c.success.fg)
+                .fill(c.layer_02)
+                .center_y()
+                .gap(4.0)
+                .child(row_content)
+                .child(
+                    IconButton::new(&CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .side(22.0)
+                        .label("停止共享")
+                        .on_press(|s: &mut UiState| s.stop_sharing())
+                        .build(k)
+                        .key("share-local-stop"),
+                ),
+        );
+    }
+    for share in &s.screen_share.shares {
+        let stream_id = share.stream_id.clone();
+        let selected = s
+            .screen_share
+            .watch
+            .as_ref()
+            .is_some_and(|w| w.stream_id == share.stream_id && w.phase.is_active());
+        let failed = s.share_failed_stream.as_deref() == Some(share.stream_id.as_str());
+        let mut item_content = row()
+            .key(format!("share-item-{}", share.stream_id))
+            .grow(1.0)
+            .center_y()
+            .gap(6.0)
+            .role("button")
+            .help(share.publisher_name.clone())
+            .child(
+                rune::icon(&SCREEN_SHARE, 16.0)
+                    .key(format!("share-item-icon-{}", share.stream_id))
+                    .color(if selected { c.bg_accent } else { c.text_muted }),
+            )
+            .child(
+                text(share.publisher_name.clone())
+                    .key(format!("share-item-name-{}", share.stream_id))
+                    .font(k.ty.small_medium)
+                    .color(c.text_base)
+                    .grow(1.0)
+                    .truncate(),
+            );
+        if failed {
+            item_content = item_content.child(
+                text("连接失败")
+                    .key(format!("share-failed-{}", share.stream_id))
+                    .font(k.ty.small)
+                    .color(c.danger.fg),
+            );
+        } else if selected {
+            item_content = item_content.child(
+                text("观看中")
+                    .key(format!("share-watching-{}", share.stream_id))
+                    .font(k.ty.small)
+                    .color(c.bg_accent),
+            );
+        }
+        let id_click = stream_id.clone();
+        let item_content = item_content.on_press(move |s: &mut UiState, tx: &mut rune::Tx| {
+            s.toggle_watch_share(&id_click);
+            s.sync_share_window(tx);
+        });
+        let mut row_el = row()
+            .key(format!("share-row-{}", stream_id))
+            .w_full()
+            .px(6.0)
+            .py(4.0)
+            .radius(k.radius.sm)
+            .border(
+                1.0,
+                if selected {
+                    c.bg_accent
+                } else if failed {
+                    c.danger.border
+                } else {
+                    c.border_base
+                },
+            )
+            .fill(c.layer_02)
+            .center_y()
+            .gap(4.0)
+            .child(item_content);
+        if failed {
+            row_el = row_el.child(
+                IconButton::new(&RETRY)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .side(22.0)
+                    .label("重试")
+                    .on_press(|s: &mut UiState, tx: &mut rune::Tx| {
+                        s.retry_watch();
+                        s.sync_share_window(tx);
+                    })
+                    .build(k)
+                    .key(format!("share-retry-{}", stream_id)),
+            );
+        } else if selected {
+            row_el = row_el.child(
+                IconButton::new(&CLOSE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .side(22.0)
+                    .label("停止观看")
+                    .on_press(|s: &mut UiState, tx: &mut rune::Tx| {
+                        s.stop_watching();
+                        s.sync_share_window(tx);
+                    })
+                    .build(k)
+                    .key(format!("share-stop-{}", stream_id)),
+            );
+        }
+        list = list.child(row_el);
+    }
+    Some(list)
 }
 
 fn joined_member_row(m: &Member, s: &UiState, k: &Kit) -> El {
@@ -672,6 +881,19 @@ fn build_footer(s: &UiState, k: &Kit) -> El {
         .child(mic_button)
         .child(meter);
 
+    let sharing = s.is_sharing_local();
+    let share_button = IconButton::new(&SCREEN_SHARE)
+        .variant(IconButtonVariant::GhostMuted)
+        .side(34.0)
+        .label(if sharing { "停止共享" } else { "屏幕共享" })
+        .disabled(!joined)
+        .on_press(|s: &mut UiState, tx: &mut rune::Tx| {
+            s.toggle_share_button();
+            s.sync_share_window(tx);
+        })
+        .build(k)
+        .key("footer-share");
+
     let leave_button = IconButton::new(&EXIT)
         .variant(IconButtonVariant::GhostDanger)
         .side(34.0)
@@ -681,14 +903,23 @@ fn build_footer(s: &UiState, k: &Kit) -> El {
         .build(k)
         .key("footer-leave");
 
-    let controls = row()
+    let mut controls = row()
         .key("footer-controls")
         .w_full()
         .center_y()
-        .gap(12.0)
+        .gap(8.0)
         .child(mic_group)
         .child(el().grow(1.0))
-        .child(leave_button);
+        .child(share_button);
+    if sharing {
+        controls = controls.child(
+            text("共享中")
+                .key("footer-share-active")
+                .font(k.ty.small)
+                .color(c.success.fg),
+        );
+    }
+    let controls = controls.child(leave_button);
 
     col()
         .key("footer")
@@ -701,6 +932,285 @@ fn build_footer(s: &UiState, k: &Kit) -> El {
         .child(top)
         .child(volume_row)
         .child(controls)
+}
+
+fn build_share_stage(s: &UiState, k: &Kit) -> El {
+    let c = &k.c;
+    let Some(watch) = s.screen_share.watch.as_ref() else {
+        return col().key("share-stage").grow(1.0).h_full();
+    };
+    let publisher_id = watch.publisher_id.clone();
+    let volume = s.share_volume(&publisher_id);
+
+    let top = row()
+        .key("share-stage-top")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .px(12.0)
+        .py(8.0)
+        .child(
+            text(watch.publisher_name.clone())
+                .key("share-publisher-name")
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(
+            IconButton::new(if s.share_fullscreen {
+                &MINIMIZE
+            } else {
+                &MAXIMIZE
+            })
+            .variant(IconButtonVariant::GhostMuted)
+            .side(30.0)
+            .label(if s.share_fullscreen {
+                "退出全屏"
+            } else {
+                "全屏"
+            })
+            .on_press(|s: &mut UiState, tx: &mut rune::Tx| s.toggle_share_fullscreen(tx))
+            .build(k)
+            .key("share-fullscreen"),
+        )
+        .child(
+            IconButton::new(&CLOSE)
+                .variant(IconButtonVariant::GhostDanger)
+                .side(30.0)
+                .label("停止观看")
+                .on_press(|s: &mut UiState, tx: &mut rune::Tx| {
+                    s.stop_watching();
+                    s.sync_share_window(tx);
+                })
+                .build(k)
+                .key("share-stop-watching"),
+        );
+
+    let mut video_area = col()
+        .key("share-video-area")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center();
+    match &watch.phase {
+        WatchPhase::Connecting => {
+            video_area = video_area.child(
+                text("连接中…")
+                    .key("share-status-connecting")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_muted),
+            );
+        }
+        WatchPhase::Connected => {
+            video_area = video_area.child(
+                el().key("share-video-surface")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .native_surface(&s.share_surface, SurfaceFit::Fit),
+            );
+        }
+        WatchPhase::Failed(_) => {
+            video_area = video_area.child(
+                text("连接失败")
+                    .key("share-status-failed")
+                    .font(k.ty.ui_medium)
+                    .color(c.danger.fg),
+            );
+        }
+    }
+    if !watch.system_audio_available {
+        video_area = video_area.child(
+            text("系统声音不可用")
+                .key("share-audio-unavailable")
+                .font(k.ty.small)
+                .color(c.warning.fg),
+        );
+    }
+
+    let volume_icon = if volume == 0 { &MUTE } else { &SPEAKER };
+    let publisher_for_slider = publisher_id.clone();
+    let slider = Slider::new("share-volume-slider", volume as f32)
+        .range(0.0..=200.0)
+        .step(10.0)
+        .label("共享音量")
+        .hide_label()
+        .fill()
+        .value_text(format!("{volume}%"))
+        .on_change(move |s: &mut UiState, value, _| {
+            let stepped = ((value / 10.0).round() * 10.0).clamp(0.0, 200.0) as u8;
+            s.set_share_volume(&publisher_for_slider, stepped);
+        })
+        .build(k);
+    let bottom = row()
+        .key("share-volume-row")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .px(12.0)
+        .py(8.0)
+        .child(
+            rune::icon(volume_icon, 16.0)
+                .key(if volume == 0 {
+                    "share-volume-icon-mute"
+                } else {
+                    "share-volume-icon"
+                })
+                .color(if volume == 0 { c.danger.fg } else { c.icon_muted }),
+        )
+        .child(slider)
+        .child(
+            text(format!("{volume}%"))
+                .key("share-volume-value")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+
+    col()
+        .key("share-stage")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .fill(c.bg_base)
+        .child(top)
+        .child(video_area)
+        .child(bottom)
+}
+
+fn build_share_picker(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
+    let c = &k.c;
+    let Some(picker) = &s.share_picker else {
+        return;
+    };
+    let mut content = col()
+        .key("share-picker-body")
+        .w_full()
+        .gap(8.0);
+    if picker.loading {
+        content = content.child(
+            text("加载中…")
+                .key("share-picker-loading")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
+    if let Some(err) = &picker.error {
+        content = content.child(
+            text(err.clone())
+                .key("share-picker-error")
+                .font(k.ty.small)
+                .color(c.danger.fg),
+        );
+    }
+    let mut sources = col()
+        .key("share-picker-sources")
+        .w_full()
+        .gap(4.0)
+        .h(220.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    for source in &picker.sources {
+        let selected = picker.selected_id.as_deref() == Some(source.id.as_str());
+        let id = source.id.clone();
+        let thumb = match &source.thumbnail {
+            Some(pixels) => el()
+                .key(format!("share-source-thumb-{}", source.id))
+                .w(84.0)
+                .h(48.0)
+                .radius(k.radius.sm)
+                .pixels_fit(pixels, SurfaceFit::Fit),
+            None => el()
+                .key(format!("share-source-thumb-placeholder-{}", source.id))
+                .w(84.0)
+                .h(48.0)
+                .center()
+                .radius(k.radius.sm)
+                .fill(c.layer_03)
+                .child(
+                    rune::icon(
+                        if source.is_window {
+                            &APP_WINDOW
+                        } else {
+                            &MONITOR
+                        },
+                        18.0,
+                    )
+                    .color(c.text_faint),
+                ),
+        };
+        sources = sources.child(
+            row()
+                .key(format!("share-source-{}", source.id))
+                .w_full()
+                .h(54.0)
+                .px(6.0)
+                .center_y()
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .border(1.0, if selected { c.bg_accent } else { c.border_base })
+                .fill(if selected { c.layer_03 } else { c.layer_02 })
+                .role("button")
+                .help(source.title.clone())
+                .on_press(move |s: &mut UiState| s.select_share_source(&id))
+                .child(thumb)
+                .child(
+                    text(source.title.clone())
+                        .key(format!("share-source-title-{}", source.id))
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                ),
+        );
+    }
+    content = content.child(sources);
+    let audio_switch = Switch::new(picker.with_audio)
+        .label("系统声音")
+        .hide_label()
+        .on_toggle(|s: &mut UiState| s.toggle_share_with_audio())
+        .build(k)
+        .key("share-picker-audio-switch")
+        .help("系统声音");
+    content = content.child(
+        row()
+            .key("share-picker-audio-row")
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                text("系统声音")
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .grow(1.0),
+            )
+            .child(audio_switch),
+    );
+    let cancel = Button::new("取消")
+        .variant(ButtonVariant::Neutral)
+        .on_press(|s: &mut UiState| s.cancel_share_picker())
+        .build(k)
+        .key("share-picker-cancel");
+    let confirm = Button::new("共享")
+        .variant(ButtonVariant::Submit)
+        .disabled(picker.loading || picker.selected_source().is_none())
+        .on_press(|s: &mut UiState| s.confirm_share_picker())
+        .build(k)
+        .key("share-picker-confirm");
+    let footer = row()
+        .w_full()
+        .justify_end()
+        .gap(8.0)
+        .child(cancel)
+        .child(confirm);
+    Dialog::new("modal-share-picker", "屏幕共享")
+        .open(true)
+        .fit()
+        .width(380.0)
+        .close_button(false)
+        .on_close(|s: &mut UiState| s.cancel_share_picker())
+        .child(content)
+        .footer(footer)
+        .build(k, layer);
 }
 
 fn dialog_footer(k: &Kit, confirm_label: &str, danger: bool, submitting: bool) -> El {
@@ -973,7 +1483,14 @@ mod tests {
         if state.token_base == crate::ui::state::default_token_url() {
             state.token_base = "http://127.0.0.1:1".to_string();
         }
-        let mut rt = Runtime::new(state, crate::ui::view, SIZE, Env::new(true, 1.0));
+        runtime_with_size(state, SIZE)
+    }
+
+    fn runtime_with_size(mut state: UiState, size: (f32, f32)) -> Runtime<UiState> {
+        if state.token_base == crate::ui::state::default_token_url() {
+            state.token_base = "http://127.0.0.1:1".to_string();
+        }
+        let mut rt = Runtime::new(state, crate::ui::view, size, Env::new(true, 1.0));
         rt.frame(0.0);
         rt
     }
@@ -1604,6 +2121,339 @@ mod tests {
         assert!(!find_el(&rt, "modal-invite-code").disabled);
         assert!(!find_el(&rt, "modal-domain-join").disabled);
         assert!(find_el(&rt, "modal-domain-create").disabled);
+    }
+
+    #[test]
+    fn share_button_disabled_without_channel_and_source_picker_flow() {
+        let rt = runtime_scene("home-channels");
+        assert!(has_key(&rt, "footer-share"));
+        assert!(find_el(&rt, "footer-share").disabled, "未加入频道禁用共享入口");
+
+        // 来源选择器：来源列表、缩略图占位、系统声音默认开启、取消/确认
+        let mut rt = runtime_scene("home-share-picker");
+        for key in [
+            "modal-share-picker-dialog",
+            "share-picker-body",
+            "share-picker-sources",
+            "share-source-display:1",
+            "share-source-window:42",
+            "share-picker-audio-switch",
+            "share-picker-cancel",
+            "share-picker-confirm",
+        ] {
+            assert!(has_key(&rt, key), "来源选择器缺少 {key}");
+        }
+        let tree = a11y_text(&rt);
+        for needle in ["屏幕共享", "显示器 1", "游戏窗口", "系统声音", "取消", "共享"] {
+            assert!(tree.contains(needle), "来源选择器缺少 {needle}: {tree}");
+        }
+        assert!(rt.state.share_picker.as_ref().unwrap().with_audio, "系统声音默认开启");
+        assert_eq!(
+            rt.state.share_picker.as_ref().unwrap().selected_id.as_deref(),
+            Some("display:1")
+        );
+        click(&mut rt, "share-source-window:42");
+        assert_eq!(
+            rt.state.share_picker.as_ref().unwrap().selected_id.as_deref(),
+            Some("window:42")
+        );
+        click(&mut rt, "share-picker-audio-switch");
+        assert!(!rt.state.share_picker.as_ref().unwrap().with_audio);
+        click(&mut rt, "share-picker-confirm");
+        assert!(rt.state.share_picker.is_none(), "确认后关闭来源选择器");
+
+        let mut rt = runtime_scene("home-share-picker");
+        click(&mut rt, "share-picker-cancel");
+        assert!(rt.state.share_picker.is_none(), "取消关闭来源选择器");
+
+        // 来源映射字段
+        let item = crate::ui::state::ShareSourceItem::from_entry(
+            crate::capture::ScreenSourceEntry {
+                id: "window:7".into(),
+                title: "窗口 7".into(),
+                kind: crate::capture::SourceKind::Window,
+                handle: Some(7),
+            },
+        );
+        assert!(item.is_window);
+        assert_eq!(item.handle, Some(7));
+        assert_eq!(item.width, 1280);
+        assert_eq!(item.height, 720);
+    }
+
+    #[test]
+    fn share_list_only_joined_click_switches_watch_and_stops() {
+        let rt = runtime_scene("home-channels");
+        assert!(!has_key(&rt, "share-list"), "未加入频道不得显示共享列表");
+
+        let mut rt = runtime_scene("home-shares");
+        for key in ["share-list", "share-item-s1", "share-item-s2"] {
+            assert!(has_key(&rt, key), "共享列表缺少 {key}");
+        }
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("阿强") && tree.contains("小美"));
+
+        click(&mut rt, "share-item-s2");
+        assert_eq!(
+            rt.state.screen_share.watch.as_ref().unwrap().stream_id,
+            "s2"
+        );
+        assert!(rt.state.share_window_expanded, "开始观看后扩展窗口");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(has_key(&rt, "share-stage"));
+        assert!(has_key(&rt, "share-status-connecting"));
+        rt.state.screen_share.watch.as_mut().unwrap().phase = WatchPhase::Connected;
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(has_key(&rt, "share-video-surface"));
+
+        // 切换观看目标
+        click(&mut rt, "share-item-s1");
+        assert_eq!(
+            rt.state.screen_share.watch.as_ref().unwrap().stream_id,
+            "s1"
+        );
+        assert_eq!(rt.state.screen_share.shares.len(), 2, "切换不影响共享列表");
+
+        // 停止观看：只结束观看，不影响共享者列表
+        rt.invalidate();
+        rt.frame(0.0);
+        click(&mut rt, "share-stop-s1");
+        assert!(rt.state.screen_share.watch.is_none());
+        assert!(!rt.state.share_window_expanded, "停止观看恢复默认窗口");
+        assert_eq!(rt.state.screen_share.shares.len(), 2);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(!has_key(&rt, "share-stage"));
+        assert!(has_key(&rt, "share-item-s1"));
+    }
+
+    #[test]
+    fn watching_expands_twitch_layout_fullscreen_and_restores_default() {
+        let state = {
+            let mut s = UiState::default();
+            crate::ui::scene_home_watching(&mut s);
+            s
+        };
+        assert_eq!(state.desired_share_window_size(), (1180.0, 700.0));
+        let mut rt = runtime_with_size(state, (1180.0, 700.0));
+        for key in [
+            "main-page",
+            "main-rail",
+            "share-stage",
+            "share-stage-top",
+            "share-publisher-name",
+            "share-video-area",
+            "share-video-surface",
+            "share-fullscreen",
+            "share-stop-watching",
+            "share-volume-slider",
+            "share-audio-unavailable",
+            "main-right",
+            "channel-list",
+            "footer",
+            "master-volume-slider",
+        ] {
+            assert!(has_key(&rt, key), "扩展观看布局缺少 {key}");
+        }
+        let stage = find_el(&rt, "share-stage");
+        let right = find_el(&rt, "main-right");
+        assert!(stage.rect[0] < right.rect[0], "视频区应在左侧，侧栏在右侧");
+        assert!(
+            stage.rect[2] > right.rect[2],
+            "视频区应占主要宽度：{} vs {}",
+            stage.rect[2],
+            right.rect[2]
+        );
+        assert!(
+            (right.rect[2] - 280.0).abs() < 2.0,
+            "右侧栏应约 280 宽：{}",
+            right.rect[2]
+        );
+        let tree = a11y_text(&rt);
+        assert!(tree.contains("阿强"));
+        assert!(tree.contains("系统声音不可用"));
+        assert!(tree.contains("全屏"));
+
+        // 全屏切换
+        click(&mut rt, "share-fullscreen");
+        assert!(rt.state.share_fullscreen);
+        assert!(a11y_text(&rt).contains("退出全屏"));
+        click(&mut rt, "share-fullscreen");
+        assert!(!rt.state.share_fullscreen);
+        assert!(rt.state.is_share_view(), "退出全屏保持观看");
+
+        // 侧栏底部主音量仍可操作
+        assert!(rt.accessibility_action(
+            "master-volume-slider",
+            Action::SetValue,
+            Some(ActionData::NumericValue(55.0)),
+        ));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.master_volume, 55);
+
+        // 停止观看恢复默认窗口和布局
+        click(&mut rt, "share-stop-watching");
+        assert!(!rt.state.share_window_expanded);
+        assert_eq!(rt.state.desired_share_window_size(), (420.0, 640.0));
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(!has_key(&rt, "share-stage"));
+        assert!(has_key(&rt, "channel-c1"));
+        assert!(has_key(&rt, "footer"));
+    }
+
+    #[test]
+    fn share_volume_slider_mutes_clamps_and_persists_by_publisher() {
+        let prefs_root = std::env::temp_dir().join(format!(
+            "nbspeak-share-volume-ui-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&prefs_root);
+        let mut state = UiState::default();
+        crate::ui::scene_home_watching(&mut state);
+        state.set_prefs_root(prefs_root.clone());
+        let mut rt = runtime_with_size(state, (1180.0, 700.0));
+        assert!(has_key(&rt, "share-volume-slider"));
+        assert!(rt.accessibility_action(
+            "share-volume-slider",
+            Action::SetValue,
+            Some(ActionData::NumericValue(50.0)),
+        ));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.share_volume("u2"), 50);
+        assert_eq!(rt.state.share_volume("u3"), 100, "不同共享者互不影响");
+        let loaded = crate::audio_prefs::AudioPrefs::load(&prefs_root);
+        assert_eq!(loaded.share_volume_for("u2"), 50);
+        assert!(a11y_text(&rt).contains("50%"));
+
+        // 0% 静音图标
+        assert!(rt.accessibility_action(
+            "share-volume-slider",
+            Action::SetValue,
+            Some(ActionData::NumericValue(0.0)),
+        ));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.share_volume("u2"), 0);
+        assert!(has_key(&rt, "share-volume-icon-mute"));
+        assert!(!has_key(&rt, "share-volume-icon"));
+        assert_eq!(
+            crate::audio_prefs::AudioPrefs::load(&prefs_root).share_volume_for("u2"),
+            0
+        );
+
+        // 200% 上限与 clamp
+        assert!(rt.accessibility_action(
+            "share-volume-slider",
+            Action::SetValue,
+            Some(ActionData::NumericValue(200.0)),
+        ));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.share_volume("u2"), 200);
+        rt.state.set_share_volume("u2", 255);
+        assert_eq!(rt.state.share_volume("u2"), 200);
+        assert_eq!(
+            crate::audio_prefs::AudioPrefs::load(&prefs_root).share_volume_for("u2"),
+            200
+        );
+        let _ = std::fs::remove_dir_all(&prefs_root);
+    }
+
+    #[test]
+    fn share_states_connecting_failed_retry_on_publish_and_local_share() {
+        let rt = runtime_scene("home-share-connecting");
+        assert!(has_key(&rt, "share-status-connecting"));
+        assert!(!has_key(&rt, "share-video-surface"));
+        assert!(a11y_text(&rt).contains("连接中"));
+
+        let mut rt = runtime_scene("home-share-failed");
+        assert!(!has_key(&rt, "share-stage"));
+        assert!(has_key(&rt, "share-failed-s1"));
+        assert!(has_key(&rt, "share-retry-s1"));
+        assert!(a11y_text(&rt).contains("连接失败"));
+        click(&mut rt, "share-retry-s1");
+        assert_eq!(
+            rt.state.screen_share.watch.as_ref().unwrap().stream_id,
+            "s1"
+        );
+        assert!(rt.state.share_failed_stream.is_none());
+        assert!(rt.state.share_window_expanded);
+
+        let mut state = UiState::default();
+        crate::ui::scene_home_in_voice(&mut state);
+        state.apply_session_event(SessionEvent::ScreenShareNotice("共享已结束".into()));
+        let rt = runtime(state);
+        assert!(has_key(&rt, "share-notice"));
+        assert!(a11y_text(&rt).contains("共享已结束"));
+
+        let mut rt = runtime_scene("home-sharing");
+        for key in [
+            "share-local",
+            "share-local-status",
+            "share-local-audio-unavailable",
+            "share-local-stop",
+            "footer-share-active",
+        ] {
+            assert!(has_key(&rt, key), "本机共享状态缺少 {key}");
+        }
+        click(&mut rt, "share-local-stop");
+        assert!(!rt.state.is_sharing_local());
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(!has_key(&rt, "footer-share-active"));
+    }
+
+    #[test]
+    fn share_frame_mailbox_merges_latest_frame_and_watch_cleanup_on_end() {
+        let mut state = UiState::default();
+        crate::ui::scene_home_watching(&mut state);
+        let mailbox = crate::session::p2p::ShareFrameMailbox::new();
+        mailbox.store(std::sync::Arc::new(crate::session::p2p::ShareFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+            timestamp_us: 1,
+        }));
+        mailbox.store(std::sync::Arc::new(crate::session::p2p::ShareFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![8; 16],
+            timestamp_us: 2,
+        }));
+        state.share_frames = Some(mailbox.clone());
+        assert!(state.apply_share_frame());
+        assert!(!state.apply_share_frame(), "同序号帧不重复上传");
+        assert_eq!(state.share_frame_seq, 2);
+        mailbox.store(std::sync::Arc::new(crate::session::p2p::ShareFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![16; 16],
+            timestamp_us: 3,
+        }));
+        assert!(state.apply_share_frame());
+        assert_eq!(state.share_frame_seq, 3);
+
+        // 会话结束：清理共享状态、画面邮箱与窗口
+        state.session = Some(crate::ui::state::fake_session());
+        state.apply_session_event(SessionEvent::Ended(
+            crate::session::runner::EndReason::Left,
+        ));
+        assert!(state.screen_share.shares.is_empty());
+        assert!(state.screen_share.watch.is_none());
+        assert!(state.screen_share.local_share.is_none());
+        assert!(state.share_frames.is_none());
+        assert!(!state.share_fullscreen);
+        assert_eq!(state.desired_share_window_size(), (420.0, 640.0));
+
+        // 关闭流程仍先通知会话离开
+        state.session = Some(crate::ui::state::fake_session());
+        let mut rt = runtime(state);
+        let mut response = None;
+        rt.update(|s, tx| {
+            response = Some(crate::ui::on_close_request(s, tx));
+        });
+        assert!(matches!(response, Some(rune::CloseResponse::Defer)));
     }
 
     #[test]

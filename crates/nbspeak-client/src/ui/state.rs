@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rune::{AppHandle, TextEdit};
+use rune::native_surface::{ByteFrame, ColorInfo, Format};
+use rune::{AppHandle, NativeSurface, ResizeAnchor, TextEdit, Tx};
 use rune_kit::SelectState;
 
 use crate::api::{
@@ -17,12 +18,15 @@ use crate::api::{
 use crate::audio::chain::client_chain;
 use crate::audio::devices::{self, AudioDevice, DEFAULT_DEVICE_ID};
 use crate::audio::monitor::{self, MicTestOptions, MicTestSession};
-use crate::audio_prefs::AudioPrefs;
+use crate::audio_prefs::{AudioPrefs, SHARE_VOLUME_DEFAULT, SHARE_VOLUME_MAX};
+use crate::capture::{self, ScreenSourceEntry, SourceKind};
 use crate::clipboard::{Clipboard, MemoryClipboard};
 use crate::identity_store::{
     IdentityStore, LocalIdentityStore, StoredIdentity,
 };
+use crate::session::p2p::ShareFrameMailbox;
 use crate::session::runner::{EndReason, SessionEvent, SessionHandle, SessionOptions};
+use crate::session::screen_share::{ScreenShareSnapshot, WatchPhase, WatchState};
 use crate::session::snapshot::{
     ConnectionQuality, ConnectionState, Member, RoomSnapshot,
 };
@@ -45,6 +49,68 @@ pub const MASTER_VOLUME_STEP: u8 = 5;
 pub const MEMBER_VOLUME_DEFAULT: u8 = 100;
 pub const MEMBER_VOLUME_STEP: u8 = 10;
 pub const MEMBER_VOLUME_MAX: u8 = 200;
+
+pub const SHARE_VOLUME_MIN: u8 = 0;
+pub const SHARE_VOLUME_STEP: u8 = 10;
+pub const SHARE_VOLUME_UI_MAX: u8 = 200;
+/// 默认主窗口尺寸。
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (420.0, 640.0);
+/// 观看共享时的扩展窗口尺寸（向右扩展，主播页式布局）。
+pub const SHARE_WINDOW_SIZE: (f32, f32) = (1180.0, 700.0);
+/// 扩展布局右侧频道/成员侧栏宽度。
+pub const SHARE_SIDEBAR_WIDTH: f32 = 280.0;
+/// 共享来源选择器缩略图最长边。
+pub const SHARE_THUMBNAIL_MAX_SIDE: u32 = 320;
+
+/// 来源选择器中的一条共享来源。
+#[derive(Clone)]
+pub struct ShareSourceItem {
+    pub id: String,
+    pub title: String,
+    pub is_window: bool,
+    pub handle: Option<isize>,
+    pub width: u32,
+    pub height: u32,
+    pub thumbnail: Option<rune::Pixels>,
+}
+
+impl ShareSourceItem {
+    /// 由枚举结果构造来源条目；未知尺寸按类型回退到 1080p/720p。
+    pub fn from_entry(entry: ScreenSourceEntry) -> Self {
+        let is_window = entry.kind == SourceKind::Window;
+        let size_hint = if is_window {
+            (1280, 720)
+        } else {
+            (1920, 1080)
+        };
+        ShareSourceItem {
+            id: entry.id,
+            title: entry.title,
+            is_window,
+            handle: entry.handle,
+            width: size_hint.0,
+            height: size_hint.1,
+            thumbnail: None,
+        }
+    }
+}
+
+/// 屏幕共享来源选择弹层状态。
+#[derive(Clone)]
+pub struct SharePickerState {
+    pub loading: bool,
+    pub error: Option<String>,
+    pub sources: Vec<ShareSourceItem>,
+    pub selected_id: Option<String>,
+    pub with_audio: bool,
+}
+
+impl SharePickerState {
+    pub fn selected_source(&self) -> Option<&ShareSourceItem> {
+        let id = self.selected_id.as_deref()?;
+        self.sources.iter().find(|source| source.id == id)
+    }
+}
 
 /// 复制反馈显示时长。
 pub const COPIED_FEEDBACK: Duration = Duration::from_secs(2);
@@ -247,7 +313,20 @@ pub struct UiState {
     // 音量
     pub master_volume: u8,
     pub member_volumes: BTreeMap<String, u8>,
+    pub share_volumes: BTreeMap<String, u8>,
     pub volume_panel_member: Option<String>,
+    // 屏幕共享
+    pub screen_share: ScreenShareSnapshot,
+    pub share_notice: Option<String>,
+    pub share_failed_stream: Option<String>,
+    pub share_failed_message: Option<String>,
+    pub share_picker: Option<SharePickerState>,
+    pub share_surface: NativeSurface,
+    pub share_frames: Option<ShareFrameMailbox>,
+    pub share_frame_seq: u64,
+    pub share_window_expanded: bool,
+    pub share_fullscreen: bool,
+    share_bridge_generation: u64,
     // 设置页
     pub settings_nickname: TextEdit,
     pub settings_error: Option<String>,
@@ -310,7 +389,19 @@ impl Default for UiState {
             session: None,
             master_volume: MASTER_VOLUME_DEFAULT,
             member_volumes: BTreeMap::new(),
+            share_volumes: BTreeMap::new(),
             volume_panel_member: None,
+            screen_share: ScreenShareSnapshot::default(),
+            share_notice: None,
+            share_failed_stream: None,
+            share_failed_message: None,
+            share_picker: None,
+            share_surface: NativeSurface::new(),
+            share_frames: None,
+            share_frame_seq: 0,
+            share_window_expanded: false,
+            share_fullscreen: false,
+            share_bridge_generation: 0,
             settings_nickname: TextEdit::new(""),
             settings_error: None,
             settings_saving: false,
@@ -350,6 +441,7 @@ impl UiState {
         self.clipboard = Box::new(crate::clipboard::SystemClipboard);
         let prefs = AudioPrefs::load(&root);
         self.member_volumes = prefs.member_volumes;
+        self.share_volumes = prefs.share_volumes;
         self.input_device = prefs.input_device;
         self.output_device = prefs.output_device;
         self.denoise_enabled = prefs.denoise_enabled;
@@ -516,6 +608,13 @@ impl UiState {
         self.menu = None;
         self.modal = None;
         self.volume_panel_member = None;
+        self.share_picker = None;
+        self.share_notice = None;
+        self.share_failed_stream = None;
+        self.share_failed_message = None;
+        self.screen_share = ScreenShareSnapshot::default();
+        self.share_fullscreen = false;
+        self.share_surface.clear();
     }
 
     // ---------- 域列表与详情 ----------
@@ -1476,6 +1575,7 @@ impl UiState {
         options.threshold_db = self.threshold;
         options.master_volume = self.master_volume;
         options.member_volumes = self.member_volumes.clone();
+        options.share_volumes = self.share_volumes.clone();
         options.input_device = self.input_device.clone();
         options.output_device = self.output_device.clone();
         options.mic_chain = client_chain(self.denoise_enabled);
@@ -1486,10 +1586,15 @@ impl UiState {
                 } else {
                     None
                 };
+                self.share_frames = Some(handle.share_frames());
+                self.share_frame_seq = 0;
+                self.share_bridge_generation = self.share_bridge_generation.wrapping_add(1);
+                self.share_surface.clear();
                 self.session = Some(handle);
                 self.session_channel_id = Some(channel_id.to_string());
                 if let (Some(app), Some(events)) = (self.app_handle.clone(), events) {
                     super::flow::spawn_session_bridge(events, app);
+                    self.spawn_share_frame_bridge();
                 }
             }
             Err(err) => {
@@ -1510,6 +1615,16 @@ impl UiState {
         self.warnings.clear();
         self.volume_panel_member = None;
         self.master_volume = MASTER_VOLUME_DEFAULT;
+        self.screen_share = ScreenShareSnapshot::default();
+        self.share_notice = None;
+        self.share_failed_stream = None;
+        self.share_failed_message = None;
+        self.share_picker = None;
+        self.share_frames = None;
+        self.share_frame_seq = 0;
+        self.share_bridge_generation = self.share_bridge_generation.wrapping_add(1);
+        self.share_fullscreen = false;
+        self.share_surface.clear();
     }
 
     pub fn apply_session_event(&mut self, event: SessionEvent) -> bool {
@@ -1520,6 +1635,14 @@ impl UiState {
             }
             SessionEvent::Warning(text) => {
                 self.set_warning(short_warning(&text));
+                false
+            }
+            SessionEvent::ScreenShare(snapshot) => {
+                self.apply_screen_share_snapshot(snapshot);
+                false
+            }
+            SessionEvent::ScreenShareNotice(text) => {
+                self.share_notice = Some(short_warning(&text));
                 false
             }
             SessionEvent::Ended(reason) => {
@@ -1682,11 +1805,434 @@ impl UiState {
         };
         let prefs = AudioPrefs {
             member_volumes: self.member_volumes.clone(),
+            share_volumes: self.share_volumes.clone(),
             input_device: self.input_device.clone(),
             output_device: self.output_device.clone(),
             denoise_enabled: self.denoise_enabled,
         };
         let _ = prefs.save(root);
+    }
+
+    // ---------- 屏幕共享 ----------
+
+    pub fn share_volume(&self, publisher_id: &str) -> u8 {
+        self.share_volumes
+            .get(publisher_id)
+            .copied()
+            .unwrap_or(SHARE_VOLUME_DEFAULT)
+    }
+
+    pub fn set_share_volume(&mut self, publisher_id: &str, volume: u8) {
+        let volume = volume.min(SHARE_VOLUME_MAX);
+        self.share_volumes.insert(publisher_id.to_string(), volume);
+        if let Some(session) = &self.session {
+            session.set_share_volume(publisher_id, volume);
+        }
+        self.save_audio_prefs();
+    }
+
+    /// 是否处于扩展观看布局（连接中或已连接）。
+    pub fn is_share_view(&self) -> bool {
+        self.is_joined()
+            && self
+                .screen_share
+                .watch
+                .as_ref()
+                .is_some_and(|watch| watch.phase.is_active())
+    }
+
+    pub fn watching_share(&self) -> Option<&WatchState> {
+        self.screen_share.watch.as_ref()
+    }
+
+    pub fn is_sharing_local(&self) -> bool {
+        self.screen_share.local_share.is_some()
+    }
+
+    /// 当前观看状态对应的目标窗口尺寸。
+    pub fn desired_share_window_size(&self) -> (f32, f32) {
+        if self.is_share_view() {
+            SHARE_WINDOW_SIZE
+        } else {
+            DEFAULT_WINDOW_SIZE
+        }
+    }
+
+    /// 根据观看状态切换窗口尺寸/锚点并维护全屏退出。
+    pub fn sync_share_window(&mut self, tx: &mut Tx) {
+        let want = self.is_share_view();
+        if want && !self.share_window_expanded {
+            tx.set_resize_anchor(ResizeAnchor::TopLeft);
+            tx.resize_window(self.desired_share_window_size());
+            self.share_window_expanded = true;
+        } else if !want && self.share_window_expanded {
+            if self.share_fullscreen {
+                tx.set_full_screen(false);
+                self.share_fullscreen = false;
+            }
+            tx.set_resize_anchor(ResizeAnchor::TopLeft);
+            tx.resize_window(self.desired_share_window_size());
+            self.share_window_expanded = false;
+        } else if !want && self.share_fullscreen {
+            tx.set_full_screen(false);
+            self.share_fullscreen = false;
+        }
+    }
+
+    pub fn toggle_share_fullscreen(&mut self, tx: &mut Tx) {
+        if !self.is_share_view() {
+            return;
+        }
+        self.share_fullscreen = !self.share_fullscreen;
+        tx.set_full_screen(self.share_fullscreen);
+    }
+
+    fn clear_share_frame_surface(&mut self) {
+        self.share_surface.clear();
+        self.share_frame_seq = 0;
+    }
+
+    pub fn toggle_share_button(&mut self) {
+        if !self.is_joined() {
+            return;
+        }
+        if self.is_sharing_local() {
+            self.stop_sharing();
+        } else {
+            self.open_share_picker();
+        }
+    }
+
+    pub fn open_share_picker(&mut self) {
+        if !self.is_joined() || self.is_sharing_local() {
+            return;
+        }
+        self.share_notice = None;
+        self.share_picker = Some(SharePickerState {
+            loading: true,
+            error: None,
+            sources: Vec::new(),
+            selected_id: None,
+            with_audio: true,
+        });
+        let Some(app) = self.app_handle.clone() else {
+            if let Some(picker) = &mut self.share_picker {
+                picker.loading = false;
+            }
+            return;
+        };
+        capture::list_sources_async(move |result| {
+            app.update(move |s, tx| {
+                s.apply_share_sources_result(result);
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn apply_share_sources_result(&mut self, result: Result<Vec<ScreenSourceEntry>, String>) {
+        let Some(picker) = &mut self.share_picker else {
+            return;
+        };
+        picker.loading = false;
+        match result {
+            Ok(entries) => {
+                let items: Vec<ShareSourceItem> = entries
+                    .into_iter()
+                    .map(ShareSourceItem::from_entry)
+                    .collect();
+                if items.is_empty() {
+                    picker.error = Some("未找到可共享来源".to_string());
+                    picker.sources.clear();
+                    picker.selected_id = None;
+                    return;
+                }
+                picker.selected_id = Some(items[0].id.clone());
+                picker.sources = items;
+                picker.error = None;
+                let ids: Vec<String> = picker
+                    .sources
+                    .iter()
+                    .map(|source| source.id.clone())
+                    .collect();
+                let Some(app) = self.app_handle.clone() else {
+                    return;
+                };
+                for id in ids {
+                    let app = app.clone();
+                    let id_for_cb = id.clone();
+                    capture::load_thumbnail_async(
+                        id.clone(),
+                        SHARE_THUMBNAIL_MAX_SIDE,
+                        move |thumb| {
+                            app.update(move |s, tx| {
+                                if let Some(picker) = &mut s.share_picker {
+                                    if let Some(item) = picker
+                                        .sources
+                                        .iter_mut()
+                                        .find(|item| item.id == id_for_cb)
+                                    {
+                                        if let Ok(image) = thumb {
+                                            item.thumbnail = Some(image.to_rune_pixels());
+                                        }
+                                    }
+                                }
+                                tx.instant();
+                            });
+                        },
+                    );
+                }
+            }
+            Err(_) => {
+                picker.error = Some("无法获取来源".to_string());
+                picker.sources.clear();
+                picker.selected_id = None;
+            }
+        }
+    }
+
+    pub fn select_share_source(&mut self, source_id: &str) {
+        if let Some(picker) = &mut self.share_picker {
+            if picker.sources.iter().any(|source| source.id == source_id) {
+                picker.selected_id = Some(source_id.to_string());
+                picker.error = None;
+            }
+        }
+    }
+
+    pub fn set_share_with_audio(&mut self, enabled: bool) {
+        if let Some(picker) = &mut self.share_picker {
+            picker.with_audio = enabled;
+        }
+    }
+
+    pub fn toggle_share_with_audio(&mut self) {
+        if let Some(picker) = &mut self.share_picker {
+            picker.with_audio = !picker.with_audio;
+        }
+    }
+
+    pub fn cancel_share_picker(&mut self) {
+        self.share_picker = None;
+    }
+
+    pub fn confirm_share_picker(&mut self) {
+        if self.share_picker.is_none() {
+            return;
+        }
+        if !self.is_joined() || self.session.is_none() {
+            if let Some(picker) = &mut self.share_picker {
+                picker.error = Some("未加入频道".to_string());
+            }
+            return;
+        }
+        let selected = {
+            let picker = self.share_picker.as_ref().expect("已检查存在");
+            match picker.selected_source().cloned() {
+                Some(source) => Some((source, picker.with_audio)),
+                None => None,
+            }
+        };
+        let Some((source, with_audio)) = selected else {
+            if let Some(picker) = &mut self.share_picker {
+                picker.error = Some("未选择来源".to_string());
+            }
+            return;
+        };
+        if let Some(session) = &self.session {
+            session.start_share(
+                source.id,
+                source.title,
+                source.width,
+                source.height,
+                source.is_window,
+                source.handle,
+                with_audio,
+            );
+        }
+        self.share_picker = None;
+        self.share_notice = None;
+        self.share_failed_stream = None;
+        self.share_failed_message = None;
+    }
+
+    pub fn stop_sharing(&mut self) {
+        if let Some(session) = &self.session {
+            session.stop_share();
+        }
+        self.screen_share.local_share = None;
+        self.share_picker = None;
+    }
+
+    /// 点击共享条目：同一条目停止观看，其他条目切换观看。
+    pub fn toggle_watch_share(&mut self, stream_id: &str) {
+        if !self.is_joined() {
+            return;
+        }
+        if let Some(watch) = &self.screen_share.watch {
+            if watch.stream_id == stream_id && watch.phase.is_active() {
+                self.stop_watching();
+                return;
+            }
+        }
+        self.start_watching_stream(stream_id);
+    }
+
+    fn start_watching_stream(&mut self, stream_id: &str) {
+        let Some(share) = self
+            .screen_share
+            .shares
+            .iter()
+            .find(|share| share.stream_id == stream_id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(session) = &self.session {
+            session.watch_share(stream_id);
+        }
+        self.share_notice = None;
+        self.share_failed_stream = None;
+        self.share_failed_message = None;
+        self.clear_share_frame_surface();
+        self.screen_share.watch = Some(WatchState {
+            stream_id: share.stream_id,
+            publisher_id: share.publisher_id,
+            publisher_name: share.publisher_name,
+            phase: WatchPhase::Connecting,
+            system_audio_available: share.has_audio,
+        });
+    }
+
+    pub fn stop_watching(&mut self) {
+        if let Some(session) = &self.session {
+            session.stop_watching();
+        }
+        self.screen_share.watch = None;
+        self.share_failed_stream = None;
+        self.share_failed_message = None;
+        self.clear_share_frame_surface();
+    }
+
+    pub fn retry_watch(&mut self) {
+        if let Some(stream_id) = self.share_failed_stream.clone() {
+            if self.screen_share.shares.iter().any(|s| s.stream_id == stream_id) {
+                self.start_watching_stream(&stream_id);
+            } else {
+                self.share_failed_stream = None;
+                self.share_failed_message = None;
+            }
+            return;
+        }
+        if let Some(session) = &self.session {
+            session.retry_watch();
+        }
+    }
+
+    pub fn apply_screen_share_snapshot(&mut self, snapshot: ScreenShareSnapshot) {
+        let previous_stream = self
+            .screen_share
+            .watch
+            .as_ref()
+            .map(|watch| watch.stream_id.clone());
+        let failed = snapshot.watch.as_ref().and_then(|watch| match &watch.phase {
+            WatchPhase::Failed(message) => Some((watch.stream_id.clone(), message.clone())),
+            _ => None,
+        });
+        if let Some((stream_id, message)) = failed {
+            self.share_failed_stream = Some(stream_id);
+            self.share_failed_message = Some(message);
+            let mut cleaned = snapshot;
+            cleaned.watch = None;
+            self.screen_share = cleaned;
+            self.clear_share_frame_surface();
+            return;
+        }
+        if let Some(watch) = &snapshot.watch {
+            if previous_stream.as_deref() != Some(watch.stream_id.as_str()) {
+                self.clear_share_frame_surface();
+            }
+            if self.share_failed_stream.as_deref() == Some(watch.stream_id.as_str()) {
+                self.share_failed_stream = None;
+                self.share_failed_message = None;
+            }
+        } else {
+            if self.screen_share.watch.is_some() {
+                self.clear_share_frame_surface();
+            }
+            let failed_still_exists = self
+                .share_failed_stream
+                .as_ref()
+                .is_some_and(|id| snapshot.shares.iter().any(|share| &share.stream_id == id));
+            if !failed_still_exists {
+                self.share_failed_stream = None;
+                self.share_failed_message = None;
+            }
+        }
+        if snapshot.local_share.is_some() {
+            self.share_picker = None;
+        }
+        self.screen_share = snapshot;
+    }
+
+    pub fn apply_share_frame(&mut self) -> bool {
+        if !self.is_share_view() {
+            return false;
+        }
+        let Some(frames) = &self.share_frames else {
+            return false;
+        };
+        let seq = frames.seq();
+        if seq == self.share_frame_seq {
+            return false;
+        }
+        let Some(frame) = frames.latest() else {
+            return false;
+        };
+        self.share_frame_seq = seq;
+        let bytes = ByteFrame::new(
+            frame.width,
+            frame.height,
+            Format::Rgbx,
+            ColorInfo::default(),
+            [frame.rgba.clone(), Vec::new()],
+        );
+        let _ = self.share_surface.push_bytes(bytes, seq);
+        true
+    }
+
+    fn spawn_share_frame_bridge(&self) {
+        let Some(app) = self.app_handle.clone() else {
+            return;
+        };
+        let generation = self.share_bridge_generation;
+        let _ = thread::Builder::new()
+            .name("nbspeak share frames".to_string())
+            .spawn(move || {
+                let frame_step = Duration::from_millis(33);
+                let mut next = Instant::now() + frame_step;
+                loop {
+                    let now = Instant::now();
+                    if next > now {
+                        thread::sleep(next - now);
+                    }
+                    next += frame_step;
+                    if next < Instant::now() {
+                        next = Instant::now() + frame_step;
+                    }
+                    let keep = Arc::new(std::sync::atomic::AtomicBool::new(true));
+                    let keep_check = Arc::clone(&keep);
+                    app.update(move |s, tx| {
+                        if s.share_bridge_generation != generation || s.session.is_none() {
+                            keep_check.store(false, Ordering::SeqCst);
+                        } else if s.apply_share_frame() {
+                            tx.instant();
+                        }
+                    });
+                    if !keep.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            });
     }
 
     // ---------- 音频设备 ----------
@@ -1971,6 +2517,7 @@ impl UiState {
         self.settings_saving = false;
         self.settings_status = None;
         self.member_volumes.clear();
+        self.share_volumes.clear();
         self.master_volume = MASTER_VOLUME_DEFAULT;
         self.page = Page::IdentitySetup;
         self.invalidate_polling();
@@ -2113,6 +2660,7 @@ pub fn snapshot_with_quality(
 mod tests {
     use super::*;
     use crate::session::runner::SessionEvent;
+    use crate::session::screen_share::{LocalShareState, ShareInfo};
 
     fn identity_state() -> UiState {
         let mut s = UiState::default();
@@ -2630,6 +3178,142 @@ mod tests {
         s.toggle_join_for_test("c1");
         s.poll_tick();
         assert_eq!(s.poll_requests, 3);
+    }
+
+    fn share_info(stream_id: &str, publisher_id: &str, name: &str) -> ShareInfo {
+        ShareInfo {
+            stream_id: stream_id.into(),
+            publisher_id: publisher_id.into(),
+            publisher_name: name.into(),
+            source_title: "屏幕".into(),
+            has_audio: true,
+            started_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn screen_share_state_transitions_start_stop_watch_switch_fail_retry() {
+        let mut s = main_state();
+        s.toggle_join_for_test("c1");
+
+        // 来源选择器：注入来源、选择、系统声音开关、确认开始共享
+        s.open_share_picker();
+        s.apply_share_sources_result(Ok(vec![
+            crate::capture::ScreenSourceEntry {
+                id: "display:1".into(),
+                title: "显示器 1".into(),
+                kind: crate::capture::SourceKind::Monitor,
+                handle: None,
+            },
+            crate::capture::ScreenSourceEntry {
+                id: "window:9".into(),
+                title: "窗口".into(),
+                kind: crate::capture::SourceKind::Window,
+                handle: Some(9),
+            },
+        ]));
+        assert!(s.share_picker.as_ref().unwrap().with_audio);
+        s.select_share_source("window:9");
+        s.toggle_share_with_audio();
+        assert!(!s.share_picker.as_ref().unwrap().with_audio);
+        s.confirm_share_picker();
+        assert!(s.share_picker.is_none(), "确认后关闭来源选择器");
+
+        // 本机共享状态与停止
+        s.apply_session_event(SessionEvent::ScreenShare(ScreenShareSnapshot {
+            shares: vec![],
+            local_share: Some(LocalShareState {
+                stream_id: "s-local".into(),
+                source_title: "窗口".into(),
+                has_audio: false,
+                system_audio_available: false,
+                started_at_ms: 1,
+            }),
+            watch: None,
+        }));
+        assert!(s.is_sharing_local());
+        s.stop_sharing();
+        assert!(!s.is_sharing_local());
+
+        // 多共享列表、选择观看、切换目标、停止观看
+        let a = share_info("s1", "u2", "阿强");
+        let b = share_info("s2", "u3", "小美");
+        s.apply_session_event(SessionEvent::ScreenShare(ScreenShareSnapshot {
+            shares: vec![a.clone(), b.clone()],
+            local_share: None,
+            watch: None,
+        }));
+        assert_eq!(s.screen_share.shares.len(), 2);
+        s.toggle_watch_share("s1");
+        assert_eq!(
+            s.screen_share.watch.as_ref().unwrap().stream_id,
+            "s1"
+        );
+        assert!(s.is_share_view());
+        s.toggle_watch_share("s2");
+        assert_eq!(
+            s.screen_share.watch.as_ref().unwrap().stream_id,
+            "s2"
+        );
+        s.apply_session_event(SessionEvent::ScreenShare(ScreenShareSnapshot {
+            shares: vec![a.clone(), b.clone()],
+            local_share: None,
+            watch: Some(WatchState {
+                stream_id: "s2".into(),
+                publisher_id: "u3".into(),
+                publisher_name: "小美".into(),
+                phase: WatchPhase::Connected,
+                system_audio_available: true,
+            }),
+        }));
+        assert_eq!(s.watching_share().unwrap().phase, WatchPhase::Connected);
+        s.stop_watching();
+        assert!(s.screen_share.watch.is_none());
+        assert!(!s.is_share_view());
+
+        // 观看失败：退出扩展观看状态，保留失败条目供重试
+        s.toggle_watch_share("s1");
+        s.apply_session_event(SessionEvent::ScreenShare(ScreenShareSnapshot {
+            shares: vec![a.clone(), b.clone()],
+            local_share: None,
+            watch: Some(WatchState {
+                stream_id: "s1".into(),
+                publisher_id: "u2".into(),
+                publisher_name: "阿强".into(),
+                phase: WatchPhase::Failed("连接失败".into()),
+                system_audio_available: true,
+            }),
+        }));
+        assert!(s.screen_share.watch.is_none());
+        assert_eq!(s.share_failed_stream.as_deref(), Some("s1"));
+        assert_eq!(s.share_failed_message.as_deref(), Some("连接失败"));
+        s.retry_watch();
+        assert_eq!(
+            s.screen_share.watch.as_ref().unwrap().stream_id,
+            "s1"
+        );
+        assert!(s.share_failed_stream.is_none());
+        assert_eq!(s.watching_share().unwrap().phase, WatchPhase::Connecting);
+
+        // 共享列表清空后失败状态一并清理
+        s.apply_session_event(SessionEvent::ScreenShare(ScreenShareSnapshot::default()));
+        assert!(s.share_failed_stream.is_none());
+
+        // 共享音量按共享者独立并持久化
+        let root = std::env::temp_dir().join(format!(
+            "nbspeak-state-share-volume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        s.set_prefs_root(root.clone());
+        s.set_share_volume("u2", 40);
+        s.set_share_volume("u3", 180);
+        assert_eq!(s.share_volume("u2"), 40);
+        assert_eq!(s.share_volume("u3"), 180);
+        let prefs = AudioPrefs::load(&root);
+        assert_eq!(prefs.share_volume_for("u2"), 40);
+        assert_eq!(prefs.share_volume_for("u3"), 180);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

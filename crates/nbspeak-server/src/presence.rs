@@ -105,6 +105,8 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             update_dir: std::env::temp_dir().join("nbspeak-presence-test-updates"),
             data_dir: std::env::temp_dir().join("nbspeak-presence-test-data"),
+            stun_urls: Vec::new(),
+            stun_bind_addr: None,
         }
     }
 

@@ -15,12 +15,13 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use livekit::prelude::{
-    ConnectionQuality as LkConnectionQuality, Participant, RemoteParticipant, RemoteTrack, Room,
-    RoomEvent as LiveRoomEvent, RoomOptions, TrackSource,
+    ConnectionQuality as LkConnectionQuality, LocalParticipant, Participant, RemoteParticipant,
+    RemoteTrack, Room, RoomEvent as LiveRoomEvent, RoomOptions, TrackSource,
 };
+use livekit::DataPacket;
 use livekit::DisconnectReason;
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -29,7 +30,14 @@ use crate::audio::playback::{MIX_BUFFER_SAMPLES, Mixer, OutputPlayer};
 use crate::audio::sfx::SoundEffect;
 use crate::session::mic_link::{MicProcessingOptions, MicSession};
 use crate::session::notices::WARN_OUTPUT_UNAVAILABLE;
+use crate::session::p2p::{P2PEvent, P2PManager, ShareFrameMailbox};
 use crate::session::playback_link::PlaybackLink;
+use crate::session::share_capture::{
+    CaptureEvent, ShareCaptureOptions, ShareCaptureSession,
+};
+use crate::session::screen_share::{
+    SCREEN_SHARE_TOPIC, ScreenMessage, ScreenPacket, ScreenShareSnapshot, ScreenShareState,
+};
 use crate::session::snapshot::{
     ConnectionQuality, ConnectionState, DEFAULT_METER_DB, RemoteMemberState, RoomEvent,
     RoomSnapshot, RoomState, apply_event, empty_state, snapshot as build_snapshot,
@@ -62,8 +70,28 @@ pub enum SessionCommand {
     SetMasterVolume(u8),
     /// 成员单独音量（0..=200）。
     SetMemberVolume { user_id: String, volume: u8 },
+    /// 共享系统声音按共享者独立音量（0..=200）。
+    SetShareVolume { publisher_id: String, volume: u8 },
     /// 修改当前 LiveKit 显示名。
     SetLocalName(String),
+    /// 开始本机屏幕共享（来源 ID/标题与初始视频尺寸）。
+    StartShare {
+        source_id: String,
+        source_title: String,
+        width: u32,
+        height: u32,
+        is_window: bool,
+        handle: Option<isize>,
+        with_audio: bool,
+    },
+    /// 停止本机屏幕共享。
+    StopShare,
+    /// 观看同频道某一路共享。
+    WatchShare { stream_id: String },
+    /// 停止观看当前共享。
+    StopWatching,
+    /// 重试失败的观看连接。
+    RetryWatch,
 }
 
 /// 启动会话的初始参数。
@@ -75,6 +103,7 @@ pub struct SessionOptions {
     pub threshold_db: i32,
     pub master_volume: u8,
     pub member_volumes: BTreeMap<String, u8>,
+    pub share_volumes: BTreeMap<String, u8>,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     /// 麦克风处理链顺序与启用状态。
@@ -94,6 +123,7 @@ impl SessionOptions {
             threshold_db: DEFAULT_THRESHOLD_DB,
             master_volume: 100,
             member_volumes: BTreeMap::new(),
+            share_volumes: BTreeMap::new(),
             input_device: None,
             output_device: None,
             mic_chain: default_chain(),
@@ -110,6 +140,10 @@ pub enum SessionEvent {
     Snapshot(RoomSnapshot),
     /// 房间页警告（降噪/麦克风/输出设备不可用、订阅失败等）。
     Warning(String),
+    /// 屏幕共享列表/本机共享/观看状态快照。
+    ScreenShare(ScreenShareSnapshot),
+    /// 屏幕共享相关简短提示（如“共享已结束”）。
+    ScreenShareNotice(String),
     /// 会话结束；会话线程随后退出。
     Ended(EndReason),
 }
@@ -143,6 +177,8 @@ pub struct SessionHandle {
     events: Option<std_mpsc::Receiver<SessionEvent>>,
     /// 播放链路混音器（供观察缓冲状态）。
     mixer: Arc<Mutex<Mixer<String>>>,
+    /// 观看端最新解码画面邮箱（UI 按不超过 30fps 拉取）。
+    share_frames: ShareFrameMailbox,
     /// 会话线程句柄（退出时等待它结束）。
     thread: Option<JoinHandle<()>>,
 }
@@ -161,6 +197,7 @@ impl SessionHandle {
         let threshold_db = Arc::new(AtomicI32::new(options.threshold_db.clamp(-60, -20)));
         let meter_db = Arc::new(AtomicU32::new(INITIAL_METER_DB.to_bits()));
         let mixer = Arc::new(Mutex::new(Mixer::<String>::new(MIX_BUFFER_SAMPLES)));
+        let share_frames = ShareFrameMailbox::new();
 
         let params = SessionParams {
             token_base: options.token_base,
@@ -168,6 +205,8 @@ impl SessionHandle {
             token: options.token,
             initial_master_volume: options.master_volume,
             initial_member_volumes: options.member_volumes,
+            initial_share_volumes: options.share_volumes,
+            share_frames: share_frames.clone(),
             input_device: options.input_device,
             output_device: options.output_device,
             mic_chain: options.mic_chain,
@@ -189,6 +228,7 @@ impl SessionHandle {
             meter_db,
             events: Some(event_rx),
             mixer,
+            share_frames,
             thread: Some(thread),
         })
     }
@@ -237,9 +277,63 @@ impl SessionHandle {
         })
     }
 
+    /// 设置某共享者的系统声音音量（0..=200）。
+    pub fn set_share_volume(&self, publisher_id: impl Into<String>, volume: u8) -> bool {
+        self.send_command(SessionCommand::SetShareVolume {
+            publisher_id: publisher_id.into(),
+            volume,
+        })
+    }
+
     /// 修改当前房间内本机显示名。
     pub fn set_local_name(&self, name: impl Into<String>) -> bool {
         self.send_command(SessionCommand::SetLocalName(name.into()))
+    }
+
+    /// 开始共享本机屏幕（来源与尺寸来自来源选择器）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_share(
+        &self,
+        source_id: impl Into<String>,
+        source_title: impl Into<String>,
+        width: u32,
+        height: u32,
+        is_window: bool,
+        handle: Option<isize>,
+        with_audio: bool,
+    ) -> bool {
+        self.send_command(SessionCommand::StartShare {
+            source_id: source_id.into(),
+            source_title: source_title.into(),
+            width,
+            height,
+            is_window,
+            handle,
+            with_audio,
+        })
+    }
+
+    pub fn stop_share(&self) -> bool {
+        self.send_command(SessionCommand::StopShare)
+    }
+
+    pub fn watch_share(&self, stream_id: impl Into<String>) -> bool {
+        self.send_command(SessionCommand::WatchShare {
+            stream_id: stream_id.into(),
+        })
+    }
+
+    pub fn stop_watching(&self) -> bool {
+        self.send_command(SessionCommand::StopWatching)
+    }
+
+    pub fn retry_watch(&self) -> bool {
+        self.send_command(SessionCommand::RetryWatch)
+    }
+
+    /// 观看端最新画面邮箱。
+    pub fn share_frames(&self) -> ShareFrameMailbox {
+        self.share_frames.clone()
     }
 
     /// 当前电平（dBFS）。
@@ -328,6 +422,8 @@ struct SessionParams {
     token: String,
     initial_master_volume: u8,
     initial_member_volumes: BTreeMap<String, u8>,
+    initial_share_volumes: BTreeMap<String, u8>,
+    share_frames: ShareFrameMailbox,
     input_device: Option<String>,
     output_device: Option<String>,
     mic_chain: Vec<ChainNode>,
@@ -371,6 +467,8 @@ async fn run_session(params: SessionParams) {
         token,
         initial_master_volume,
         initial_member_volumes,
+        initial_share_volumes,
+        share_frames,
         input_device,
         output_device,
         mic_chain,
@@ -387,11 +485,16 @@ async fn run_session(params: SessionParams) {
     struct Pending {
         master_volume: u8,
         member_volumes: BTreeMap<String, u8>,
+        share_volumes: BTreeMap<String, u8>,
         local_name: Option<String>,
     }
     let mut pending = Pending {
         master_volume: initial_master_volume.min(100),
         member_volumes: initial_member_volumes
+            .into_iter()
+            .map(|(k, v)| (k, v.min(200)))
+            .collect(),
+        share_volumes: initial_share_volumes
             .into_iter()
             .map(|(k, v)| (k, v.min(200)))
             .collect(),
@@ -414,6 +517,12 @@ async fn run_session(params: SessionParams) {
                 Some(SessionCommand::SetMemberVolume { user_id, volume }) => {
                     pending.member_volumes.insert(user_id, volume.min(200));
                 }
+                Some(SessionCommand::SetShareVolume {
+                    publisher_id,
+                    volume,
+                }) => {
+                    pending.share_volumes.insert(publisher_id, volume.min(200));
+                }
                 Some(SessionCommand::SetLocalName(name)) => {
                     pending.local_name = Some(name);
                 }
@@ -421,6 +530,7 @@ async fn run_session(params: SessionParams) {
                     let _ = events.send(SessionEvent::Ended(EndReason::Left));
                     return;
                 }
+                Some(_) => {}
             }
         };
     }
@@ -492,6 +602,17 @@ async fn run_session(params: SessionParams) {
     for (user_id, volume) in &pending.member_volumes {
         playback.set_member_volume(user_id, *volume);
     }
+    for (publisher_id, volume) in &pending.share_volumes {
+        playback.set_share_volume(publisher_id, *volume);
+    }
+    let (p2p_tx, mut p2p_rx) = tokio_mpsc::unbounded_channel();
+    let mut p2p = P2PManager::new(
+        connect_info.ice_servers.clone(),
+        p2p_tx,
+        share_frames,
+    );
+    let mut screen_state = ScreenShareState::new();
+    let mut capture: Option<ShareCaptureSession> = None;
     playback.reconcile_from_room(&room);
     playback.play_sfx(SoundEffect::Join);
     let mic_processing = MicProcessingOptions { chain: mic_chain };
@@ -528,7 +649,7 @@ async fn run_session(params: SessionParams) {
     let mut state = SessionState::new(
         room.name(),
         local_identity.clone(),
-        local_name,
+        local_name.clone(),
         remote,
         local_muted,
         initial_meter,
@@ -543,8 +664,15 @@ async fn run_session(params: SessionParams) {
         close_room(&room).await;
         return;
     }
+    // 加入/重连后主动请求同频道活跃共享列表。
+    let _ = send_screen_message(
+        &local,
+        None,
+        ScreenMessage::StreamListReq,
+    )
+    .await;
 
-    // 5. 会话循环：房间事件、命令、电平合并节拍三方并发等待。
+    // 5. 会话循环：房间事件、命令、P2P 事件、采集事件、电平合并节拍并发等待。
     let mut meter_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + METER_INTERVAL,
         METER_INTERVAL,
@@ -561,6 +689,34 @@ async fn run_session(params: SessionParams) {
                     ));
                     break;
                 };
+                if let LiveRoomEvent::DataReceived { payload, topic, participant, .. } = event {
+                    if topic.as_deref() == Some(SCREEN_SHARE_TOPIC) {
+                        if let Some(participant) = participant {
+                            let sender = participant.identity().as_str().to_string();
+                            if !handle_screen_packet(
+                                &payload,
+                                &sender,
+                                &local,
+                                &local_identity,
+                                &local_name,
+                                &mut screen_state,
+                                &mut p2p,
+                                &mut playback,
+                                &events,
+                            ).await {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let disconnected_identity = match &event {
+                    LiveRoomEvent::ParticipantDisconnected(participant) => {
+                        Some(participant.identity().as_str().to_string())
+                    }
+                    _ => None,
+                };
+                let reconnected = matches!(event, LiveRoomEvent::Reconnected);
                 match handle_live_event(event, &room, &local_identity, &mut state, &muted, &mut playback) {
                     LiveAction::None => {}
                     LiveAction::Snapshot(snapshot) => {
@@ -574,6 +730,70 @@ async fn run_session(params: SessionParams) {
                     LiveAction::Ended { reason } => {
                         end_reason = Some(reason);
                         break;
+                    }
+                }
+                if let Some(identity) = disconnected_identity {
+                    p2p.on_participant_left(&identity);
+                    let was_watching = screen_state
+                        .watch()
+                        .is_some_and(|watch| watch.publisher_id == identity);
+                    if screen_state.participant_left(&identity) {
+                        if was_watching {
+                            p2p.stop_watch();
+                            playback.stop_share(&identity);
+                        }
+                        if !emit_screen_state(&events, &mut screen_state) {
+                            break;
+                        }
+                    }
+                }
+                if reconnected {
+                    let had_watch = screen_state.watch().cloned();
+                    screen_state.clear_remote();
+                    if let Some(watch) = had_watch {
+                        p2p.stop_watch();
+                        playback.stop_share(&watch.publisher_id);
+                    }
+                    if !emit_screen_state(&events, &mut screen_state) {
+                        break;
+                    }
+                    let _ = send_screen_message(&local, None, ScreenMessage::StreamListReq).await;
+                }
+            }
+            Some(p2p_event) = p2p_rx.recv() => {
+                if !handle_p2p_event(
+                    p2p_event,
+                    &local,
+                    &local_identity,
+                    &mut screen_state,
+                    &mut p2p,
+                    &mut playback,
+                    &events,
+                ).await {
+                    break;
+                }
+            }
+            capture_event = next_capture_event(&mut capture) => {
+                match capture_event {
+                    Some(event) => handle_capture_event(event, &p2p).await,
+                    None => {
+                        if screen_state.local_share().is_some() {
+                            if !stop_local_share(
+                                &local,
+                                &local_identity,
+                                &mut screen_state,
+                                &mut p2p,
+                                &mut capture,
+                                &events,
+                            ).await {
+                                break;
+                            }
+                            if !emit_screen_notice(&events, "共享已中断") {
+                                break;
+                            }
+                        } else {
+                            capture = None;
+                        }
                     }
                 }
             }
@@ -607,15 +827,178 @@ async fn run_session(params: SessionParams) {
                     pending.member_volumes.insert(user_id.clone(), volume);
                     playback.set_member_volume(&user_id, volume);
                 }
+                Some(SessionCommand::SetShareVolume { publisher_id, volume }) => {
+                    let volume = volume.min(200);
+                    pending.share_volumes.insert(publisher_id.clone(), volume);
+                    playback.set_share_volume(&publisher_id, volume);
+                }
                 Some(SessionCommand::SetLocalName(name)) => {
                     pending.local_name = Some(name.clone());
                     let _ = local.set_name(name.clone()).await;
+                    local_name = name.clone();
                     let snapshot = state.apply(SessionInput::LocalNameChanged { name });
                     if events.send(SessionEvent::Snapshot(snapshot)).is_err() {
                         break;
                     }
                 }
+                Some(SessionCommand::StartShare {
+                    source_id,
+                    source_title,
+                    width,
+                    height,
+                    is_window,
+                    handle,
+                    with_audio,
+                }) => {
+                    let options = ShareCaptureOptions {
+                        source_id,
+                        source_title,
+                        is_window,
+                        handle,
+                        with_audio,
+                        width,
+                        height,
+                    };
+                    if !start_local_share(
+                        &local,
+                        &local_identity,
+                        &local_name,
+                        options,
+                        &mut screen_state,
+                        &mut p2p,
+                        &mut capture,
+                        &events,
+                    ).await {
+                        break;
+                    }
+                }
+                Some(SessionCommand::StopShare) => {
+                    if !stop_local_share(
+                        &local,
+                        &local_identity,
+                        &mut screen_state,
+                        &mut p2p,
+                        &mut capture,
+                        &events,
+                    ).await {
+                        break;
+                    }
+                }
+                Some(SessionCommand::WatchShare { stream_id }) => {
+                    let Some(share) = screen_state.share(&stream_id).cloned() else {
+                        if !emit_screen_notice(&events, "共享已结束") {
+                            break;
+                        }
+                        continue;
+                    };
+                    if let Some(previous) = screen_state.begin_watch(&share) {
+                        p2p.stop_watch();
+                        playback.stop_share(&previous.publisher_id);
+                        let _ = send_screen_message(
+                            &local,
+                            Some(&previous.publisher_id),
+                            ScreenMessage::WatchStop {
+                                viewer_id: local_identity.clone(),
+                                publisher_id: previous.publisher_id.clone(),
+                                stream_id: previous.stream_id.clone(),
+                            },
+                        ).await;
+                    }
+                    p2p.start_watch(&share.stream_id, &share.publisher_id);
+                    let share_volume = pending
+                        .share_volumes
+                        .get(&share.publisher_id)
+                        .copied()
+                        .unwrap_or(100);
+                    playback.set_share_volume(&share.publisher_id, share_volume);
+                    let _ = send_screen_message(
+                        &local,
+                        Some(&share.publisher_id),
+                        ScreenMessage::WatchRequest {
+                            viewer_id: local_identity.clone(),
+                            publisher_id: share.publisher_id.clone(),
+                            stream_id: share.stream_id.clone(),
+                        },
+                    ).await;
+                    if !emit_screen_state(&events, &mut screen_state) {
+                        break;
+                    }
+                }
+                Some(SessionCommand::StopWatching) => {
+                    if let Some(watch) = screen_state.stop_watching() {
+                        p2p.stop_watch();
+                        playback.stop_share(&watch.publisher_id);
+                        let _ = send_screen_message(
+                            &local,
+                            Some(&watch.publisher_id),
+                            ScreenMessage::WatchStop {
+                                viewer_id: local_identity.clone(),
+                                publisher_id: watch.publisher_id.clone(),
+                                stream_id: watch.stream_id.clone(),
+                            },
+                        ).await;
+                        if !emit_screen_state(&events, &mut screen_state) {
+                            break;
+                        }
+                    }
+                }
+                Some(SessionCommand::RetryWatch) => {
+                    let Some(watch) = screen_state.watch().cloned() else {
+                        continue;
+                    };
+                    let Some(share) = screen_state.share(&watch.stream_id).cloned() else {
+                        if !emit_screen_notice(&events, "共享已结束") {
+                            break;
+                        }
+                        continue;
+                    };
+                    p2p.stop_watch();
+                    playback.stop_share(&share.publisher_id);
+                    p2p.start_watch(&share.stream_id, &share.publisher_id);
+                    screen_state.retry_watch(&share.stream_id);
+                    let share_volume = pending
+                        .share_volumes
+                        .get(&share.publisher_id)
+                        .copied()
+                        .unwrap_or(100);
+                    playback.set_share_volume(&share.publisher_id, share_volume);
+                    let _ = send_screen_message(
+                        &local,
+                        Some(&share.publisher_id),
+                        ScreenMessage::WatchRequest {
+                            viewer_id: local_identity.clone(),
+                            publisher_id: share.publisher_id.clone(),
+                            stream_id: share.stream_id.clone(),
+                        },
+                    ).await;
+                    if !emit_screen_state(&events, &mut screen_state) {
+                        break;
+                    }
+                }
                 Some(SessionCommand::Leave) => {
+                    if screen_state.local_share().is_some() {
+                        let _ = stop_local_share(
+                            &local,
+                            &local_identity,
+                            &mut screen_state,
+                            &mut p2p,
+                            &mut capture,
+                            &events,
+                        ).await;
+                    }
+                    if let Some(watch) = screen_state.stop_watching() {
+                        p2p.stop_watch();
+                        playback.stop_share(&watch.publisher_id);
+                        let _ = send_screen_message(
+                            &local,
+                            Some(&watch.publisher_id),
+                            ScreenMessage::WatchStop {
+                                viewer_id: local_identity.clone(),
+                                publisher_id: watch.publisher_id.clone(),
+                                stream_id: watch.stream_id.clone(),
+                            },
+                        ).await;
+                    }
                     // 先播放退出音效并等待输出完成，再关闭音频设备与会话。
                     let wait = SoundEffect::Leave.duration() + Duration::from_millis(30);
                     playback.play_sfx(SoundEffect::Leave);
@@ -626,6 +1009,12 @@ async fn run_session(params: SessionParams) {
                     break;
                 }
                 None => {
+                    screen_state.reset();
+                    p2p.stop_publisher();
+                    p2p.stop_watch();
+                    if let Some(mut session) = capture.take() {
+                        session.stop();
+                    }
                     end_reason = Some(EndReason::Left);
                     break;
                 }
@@ -638,16 +1027,563 @@ async fn run_session(params: SessionParams) {
                         break;
                     }
                 }
+                if p2p.check_watch_timeout() {
+                    if let Some(watch) = screen_state.watch().cloned() {
+                        playback.stop_share(&watch.publisher_id);
+                        if screen_state.watch_failed(&watch.stream_id, "连接失败") {
+                            if !emit_screen_state(&events, &mut screen_state) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let capture_error = capture
+                    .as_ref()
+                    .and_then(|session| session.take_error());
+                if capture_error.is_some() && screen_state.local_share().is_some() {
+                    if !stop_local_share(
+                        &local,
+                        &local_identity,
+                        &mut screen_state,
+                        &mut p2p,
+                        &mut capture,
+                        &events,
+                    ).await {
+                        break;
+                    }
+                    if !emit_screen_notice(&events, "共享已中断") {
+                        break;
+                    }
+                }
             }
         }
     }
     // 释放顺序：停采集 → 停线程（销毁上下文）→ 停止播放并清空混音器 → 断开房间。
+    screen_state.reset();
+    p2p.stop_publisher();
+    p2p.stop_watch();
+    if let Some(mut session) = capture.take() {
+        session.stop();
+    }
     release_audio(&mut mic_session, &mut playback);
     close_room(&room).await;
     if let Some(reason) = end_reason {
         let _ = events.send(SessionEvent::Ended(reason));
     }
     // 离开作用域时 runtime 在 run_session_thread 中销毁，不残留 Tokio 任务。
+}
+
+/// 发送屏幕共享状态快照与待处理提示；事件通道关闭时返回 false。
+fn emit_screen_state(
+    events: &std_mpsc::Sender<SessionEvent>,
+    state: &mut ScreenShareState,
+) -> bool {
+    if let Some(notice) = state.take_notice() {
+        if events.send(SessionEvent::ScreenShareNotice(notice)).is_err() {
+            return false;
+        }
+    }
+    events
+        .send(SessionEvent::ScreenShare(state.snapshot()))
+        .is_ok()
+}
+
+fn emit_screen_notice(events: &std_mpsc::Sender<SessionEvent>, notice: &str) -> bool {
+    events
+        .send(SessionEvent::ScreenShareNotice(notice.to_string()))
+        .is_ok()
+}
+
+/// 发送一条屏幕共享信令；`target` 为 None 时广播，否则定向发送。
+async fn send_screen_message(
+    local: &LocalParticipant,
+    target: Option<&str>,
+    message: ScreenMessage,
+) -> bool {
+    let Ok(payload) = ScreenPacket::new(message).encode() else {
+        return false;
+    };
+    let destination_identities = target
+        .map(|identity| vec![identity.into()])
+        .unwrap_or_default();
+    let packet = DataPacket {
+        payload,
+        topic: Some(SCREEN_SHARE_TOPIC.to_string()),
+        reliable: true,
+        destination_identities,
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), local.publish_data(packet)).await,
+        Ok(Ok(()))
+    )
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn new_stream_id(local_identity: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "s-{}-{}-{seq}",
+        local_identity,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stop_local_share(
+    local: &LocalParticipant,
+    local_identity: &str,
+    screen_state: &mut ScreenShareState,
+    p2p: &mut P2PManager,
+    capture: &mut Option<ShareCaptureSession>,
+    events: &std_mpsc::Sender<SessionEvent>,
+) -> bool {
+    if let Some(share) = screen_state.local_share().cloned() {
+        let _ = send_screen_message(
+            local,
+            None,
+            ScreenMessage::StreamEnded {
+                publisher_id: local_identity.to_string(),
+                stream_id: share.stream_id,
+            },
+        )
+        .await;
+    }
+    p2p.stop_publisher();
+    if let Some(mut session) = capture.take() {
+        session.stop();
+    }
+    screen_state.clear_local_share();
+    emit_screen_state(events, screen_state)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_local_share(
+    local: &LocalParticipant,
+    local_identity: &str,
+    local_name: &str,
+    options: ShareCaptureOptions,
+    screen_state: &mut ScreenShareState,
+    p2p: &mut P2PManager,
+    capture: &mut Option<ShareCaptureSession>,
+    events: &std_mpsc::Sender<SessionEvent>,
+) -> bool {
+    if screen_state.local_share().is_some() {
+        if !stop_local_share(local, local_identity, screen_state, p2p, capture, events).await {
+            return false;
+        }
+    }
+    let source_title = options.source_title.clone();
+    let requested_audio = options.with_audio;
+    let width = options.width;
+    let height = options.height;
+    let session = match ShareCaptureSession::start(options) {
+        Ok(session) => session,
+        Err(_) => {
+            return emit_screen_notice(events, "无法开始共享");
+        }
+    };
+    let audio_available = requested_audio && session.system_audio_available();
+    let stream_id = new_stream_id(local_identity);
+    if p2p
+        .start_publisher(&stream_id, width, height, audio_available)
+        .is_err()
+    {
+        return emit_screen_notice(events, "无法开始共享");
+    }
+    *capture = Some(session);
+    screen_state.set_local_share(
+        stream_id,
+        source_title,
+        audio_available,
+        audio_available,
+        now_ms(),
+    );
+    if let Some(info) = screen_state.local_share_info(local_identity, local_name) {
+        let _ = send_screen_message(
+            local,
+            None,
+            ScreenMessage::StreamStarted { stream: info },
+        )
+        .await;
+    }
+    emit_screen_state(events, screen_state)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_screen_packet(
+    payload: &[u8],
+    sender: &str,
+    local: &LocalParticipant,
+    local_identity: &str,
+    local_name: &str,
+    screen_state: &mut ScreenShareState,
+    p2p: &mut P2PManager,
+    playback: &mut PlaybackLink,
+    events: &std_mpsc::Sender<SessionEvent>,
+) -> bool {
+    let Ok(packet) = ScreenPacket::decode(payload, sender) else {
+        return true;
+    };
+    let before_watch = screen_state.watch().cloned();
+    let mut emit = false;
+    match packet.message {
+        ScreenMessage::StreamListReq => {
+            if p2p.is_publishing() {
+                if let Some(info) = screen_state.local_share_info(local_identity, local_name) {
+                    let _ = send_screen_message(
+                        local,
+                        Some(sender),
+                        ScreenMessage::StreamInfo {
+                            to: sender.to_string(),
+                            stream: info,
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+        ScreenMessage::StreamInfo { to, stream } => {
+            if screen_state.on_stream_info(&to, stream, local_identity) {
+                emit = true;
+            }
+        }
+        ScreenMessage::StreamStarted { stream } => {
+            if screen_state.on_stream_started(stream, local_identity) {
+                emit = true;
+            }
+        }
+        ScreenMessage::StreamStopped {
+            publisher_id,
+            stream_id,
+        } => {
+            if screen_state.on_stream_stopped(&publisher_id, &stream_id) {
+                emit = true;
+            }
+        }
+        ScreenMessage::StreamEnded {
+            publisher_id,
+            stream_id,
+        } => {
+            if screen_state.on_stream_stopped(&publisher_id, &stream_id) {
+                emit = true;
+            }
+        }
+        ScreenMessage::WatchRequest {
+            viewer_id,
+            publisher_id,
+            stream_id,
+        } => {
+            if publisher_id == local_identity && p2p.is_publishing() {
+                let matches_local = screen_state
+                    .local_share()
+                    .is_some_and(|share| share.stream_id == stream_id);
+                if matches_local {
+                    match p2p.handle_watch_request(&viewer_id, &stream_id).await {
+                        Ok(sdp) => {
+                            let _ = send_screen_message(
+                                local,
+                                Some(&viewer_id),
+                                ScreenMessage::SignalOffer {
+                                    publisher_id: local_identity.to_string(),
+                                    viewer_id: viewer_id.clone(),
+                                    stream_id,
+                                    sdp,
+                                },
+                            )
+                            .await;
+                        }
+                        Err(_) => {
+                            let _ = send_screen_message(
+                                local,
+                                Some(&viewer_id),
+                                ScreenMessage::StreamEnded {
+                                    publisher_id: local_identity.to_string(),
+                                    stream_id,
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+        ScreenMessage::SignalOffer {
+            publisher_id,
+            stream_id,
+            sdp,
+            viewer_id,
+        } => {
+            let matches = screen_state.watch().is_some_and(|watch| {
+                watch.publisher_id == publisher_id && watch.stream_id == stream_id
+            });
+            if matches && viewer_id == local_identity {
+                match p2p.handle_offer(&publisher_id, &stream_id, &sdp).await {
+                    Ok(answer) => {
+                        let _ = send_screen_message(
+                            local,
+                            Some(&publisher_id),
+                            ScreenMessage::SignalAnswer {
+                                publisher_id: publisher_id.clone(),
+                                viewer_id: local_identity.to_string(),
+                                stream_id,
+                                sdp: answer,
+                            },
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        p2p.stop_watch();
+                        playback.stop_share(&publisher_id);
+                        screen_state.watch_failed(&stream_id, "连接失败");
+                        emit = true;
+                    }
+                }
+            }
+        }
+        ScreenMessage::SignalAnswer {
+            publisher_id,
+            viewer_id,
+            stream_id,
+            sdp,
+        } => {
+            if publisher_id == local_identity && p2p.is_publishing() {
+                if p2p.handle_answer(&viewer_id, &sdp).await.is_err() {
+                    p2p.remove_viewer(&viewer_id);
+                }
+            }
+            let _ = stream_id;
+        }
+        ScreenMessage::IceCandidate {
+            publisher_id,
+            viewer_id,
+            stream_id,
+            from_publisher,
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            if from_publisher {
+                let matches = screen_state.watch().is_some_and(|watch| {
+                    watch.publisher_id == publisher_id && watch.stream_id == stream_id
+                });
+                if matches {
+                    let _ = p2p
+                        .handle_publisher_ice(
+                            &stream_id,
+                            &candidate,
+                            sdp_mid.as_deref(),
+                            sdp_mline_index,
+                        )
+                        .await;
+                }
+            } else if publisher_id == local_identity && p2p.is_publishing() {
+                let _ = p2p
+                    .handle_viewer_ice(
+                        &viewer_id,
+                        &candidate,
+                        sdp_mid.as_deref(),
+                        sdp_mline_index,
+                    )
+                    .await;
+            }
+        }
+        ScreenMessage::WatchStop {
+            viewer_id,
+            publisher_id,
+            ..
+        } => {
+            if publisher_id == local_identity {
+                p2p.remove_viewer(&viewer_id);
+            }
+        }
+    }
+    // 共享停止/被替换导致观看结束：清理 P2P 与共享系统声音。
+    if let Some(old) = before_watch {
+        let ended = match screen_state.watch() {
+            None => true,
+            Some(w) => w.stream_id != old.stream_id || w.publisher_id != old.publisher_id,
+        };
+        if ended {
+            p2p.stop_watch();
+            playback.stop_share(&old.publisher_id);
+            emit = true;
+        }
+    }
+    if emit {
+        emit_screen_state(events, screen_state)
+    } else {
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_p2p_event(
+    event: P2PEvent,
+    local: &LocalParticipant,
+    local_identity: &str,
+    screen_state: &mut ScreenShareState,
+    p2p: &mut P2PManager,
+    playback: &mut PlaybackLink,
+    events: &std_mpsc::Sender<SessionEvent>,
+) -> bool {
+    match event {
+        P2PEvent::PublisherIce {
+            viewer_id,
+            stream_id,
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            if p2p.is_publishing() {
+                let _ = send_screen_message(
+                    local,
+                    Some(&viewer_id),
+                    ScreenMessage::IceCandidate {
+                        publisher_id: local_identity.to_string(),
+                        viewer_id: viewer_id.clone(),
+                        stream_id,
+                        from_publisher: true,
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                    },
+                )
+                .await;
+            }
+        }
+        P2PEvent::ViewerIce {
+            publisher_id,
+            stream_id,
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            let matches = screen_state.watch().is_some_and(|watch| {
+                watch.publisher_id == publisher_id && watch.stream_id == stream_id
+            });
+            if matches {
+                let _ = send_screen_message(
+                    local,
+                    Some(&publisher_id),
+                    ScreenMessage::IceCandidate {
+                        publisher_id: publisher_id.clone(),
+                        viewer_id: local_identity.to_string(),
+                        stream_id,
+                        from_publisher: false,
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                    },
+                )
+                .await;
+            }
+        }
+        P2PEvent::PublisherState {
+            viewer_id,
+            stream_id: _,
+            state,
+        } => {
+            if matches!(
+                state,
+                livekit::webrtc::peer_connection::PeerConnectionState::Failed
+                    | livekit::webrtc::peer_connection::PeerConnectionState::Closed
+            ) {
+                p2p.remove_viewer(&viewer_id);
+            }
+        }
+        P2PEvent::ViewerState {
+            publisher_id,
+            stream_id,
+            state,
+        } => {
+            use livekit::webrtc::peer_connection::PeerConnectionState;
+            match state {
+                PeerConnectionState::Connected => {
+                    if p2p.mark_viewer_connected(&stream_id) {
+                        if screen_state.watch_connected(&stream_id) {
+                            let _ = emit_screen_state(events, screen_state);
+                        }
+                    }
+                }
+                PeerConnectionState::Failed | PeerConnectionState::Closed => {
+                    if p2p.mark_viewer_failed(&stream_id) {
+                        playback.stop_share(&publisher_id);
+                        if screen_state.watch_failed(&stream_id, "连接失败") {
+                            let _ = emit_screen_state(events, screen_state);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        P2PEvent::ViewerAudio {
+            stream_id,
+            samples,
+            channels,
+            sample_rate,
+        } => {
+            let matches = screen_state
+                .watch()
+                .is_some_and(|watch| watch.stream_id == stream_id);
+            if matches {
+                if let Some(publisher_id) = screen_state
+                    .watch()
+                    .map(|watch| watch.publisher_id.clone())
+                {
+                    playback.push_share_frames(
+                        &publisher_id,
+                        &samples,
+                        usize::from(channels.max(1)),
+                        sample_rate,
+                    );
+                }
+            }
+        }
+    }
+    true
+}
+
+async fn handle_capture_event(
+    event: CaptureEvent,
+    p2p: &P2PManager,
+) {
+    match event {
+        CaptureEvent::Video(frame) => {
+            if p2p.is_publishing() {
+                p2p.push_video_i420(
+                    frame.width,
+                    frame.height,
+                    &frame.i420,
+                    frame.timestamp_us,
+                );
+            }
+        }
+        CaptureEvent::Audio(samples) => {
+            if p2p.is_publishing() {
+                let _ = p2p.push_publisher_audio(&samples).await;
+            }
+        }
+    }
+}
+
+async fn next_capture_event(
+    capture: &mut Option<ShareCaptureSession>,
+) -> Option<CaptureEvent> {
+    match capture {
+        Some(session) => session.events.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// 停止麦克风链路与播放链路。
@@ -1113,7 +2049,9 @@ mod tests {
                 Ok(SessionEvent::Ended(reason)) => {
                     return Err(format!("会话在等待快照时结束：{reason:?}"));
                 }
-                Ok(SessionEvent::Warning(_)) => {}
+                Ok(SessionEvent::Warning(_))
+                | Ok(SessionEvent::ScreenShare(_))
+                | Ok(SessionEvent::ScreenShareNotice(_)) => {}
                 Err(err) => return Err(format!("等待快照失败：{err:?}")),
             }
         }
@@ -1300,6 +2238,78 @@ mod tests {
         assert_eq!(reason, EndReason::Unauthorized);
         assert!(handle.wait_joined(Duration::from_secs(5)));
         handle.join().expect("会话线程应正常返回");
+    }
+
+    #[test]
+    fn screen_share_commands_are_forwarded_and_leave_still_works() {
+        let token_base = spawn_slow_token_server(Duration::from_secs(5));
+        let mut handle = SessionHandle::spawn(opts(&token_base, "c1"));
+        thread::sleep(Duration::from_millis(80));
+        assert!(handle.start_share(
+            "display:1",
+            "显示器 1",
+            1920,
+            1080,
+            false,
+            None,
+            true
+        ));
+        assert!(handle.watch_share("s1"));
+        assert!(handle.stop_watching());
+        assert!(handle.retry_watch());
+        assert!(handle.set_share_volume("u2", 80));
+        assert!(handle.stop_share());
+        let _ = handle.share_frames();
+        assert!(handle.leave());
+        let reason = wait_ended(&handle, Duration::from_secs(2));
+        assert_eq!(reason, EndReason::Left);
+        assert!(handle.wait_joined(Duration::from_secs(2)));
+        handle.join().expect("会话线程应正常返回");
+    }
+
+    #[test]
+    fn screen_share_state_discovers_updates_switches_and_cleans_up() {
+        let mut screen = ScreenShareState::new();
+        let a = crate::session::screen_share::ShareInfo {
+            stream_id: "s1".into(),
+            publisher_id: "u2".into(),
+            publisher_name: "阿强".into(),
+            source_title: "屏幕".into(),
+            has_audio: true,
+            started_at_ms: 1,
+        };
+        let b = crate::session::screen_share::ShareInfo {
+            stream_id: "s2".into(),
+            publisher_id: "u3".into(),
+            publisher_name: "小美".into(),
+            source_title: "窗口".into(),
+            has_audio: false,
+            started_at_ms: 2,
+        };
+        // 加入后列表请求回复的 stream_info 定向到达
+        assert!(screen.on_stream_info("local", a.clone(), "local"));
+        assert_eq!(screen.snapshot().shares.len(), 1);
+        // 实时开始第二路
+        assert!(screen.on_stream_started(b.clone(), "local"));
+        assert_eq!(screen.snapshot().shares.len(), 2);
+        // 观看一路并切换
+        assert!(screen.begin_watch(&a).is_none());
+        assert!(screen.watch_connected("s1"));
+        let old = screen.begin_watch(&b).expect("切换返回旧会话");
+        assert_eq!(old.stream_id, "s1");
+        assert_eq!(screen.watch().unwrap().stream_id, "s2");
+        // 成员断开清理其共享与当前观看
+        assert!(screen.participant_left("u3"));
+        assert!(screen.watch().is_none());
+        assert_eq!(screen.take_notice().as_deref(), Some("共享已结束"));
+        assert_eq!(screen.snapshot().shares.len(), 1);
+        // 共享停止移除条目
+        assert!(screen.on_stream_stopped("u2", "s1"));
+        assert!(screen.snapshot().shares.is_empty());
+        // 重连清空远端共享
+        screen.on_stream_started(a, "local");
+        screen.clear_remote();
+        assert!(screen.snapshot().shares.is_empty());
     }
 
     #[test]
