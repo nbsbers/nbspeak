@@ -1,4 +1,4 @@
-//! 频道事件音效：内置 Kenney UI Audio（CC0）WAV，运行时解码为 48 kHz 单声道采样。
+//! 频道事件音效：内置 Qvantor（Freesound，CC0）WAV，运行时解码为 48 kHz 单声道采样。
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -11,6 +11,9 @@ const MUTE_WAV: &[u8] = include_bytes!("../../resources/sfx/mute.wav");
 const UNMUTE_WAV: &[u8] = include_bytes!("../../resources/sfx/unmute.wav");
 
 const MIX_RATE: u32 = 48_000;
+
+/// 内置音效回放增益（约 -6 dB），避免提示音盖过语音。
+const SFX_GAIN: f32 = 0.5;
 
 /// 频道事件音效。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +50,12 @@ pub fn samples(effect: SoundEffect) -> &'static [f32] {
             decode_wav(MUTE_WAV),
             decode_wav(UNMUTE_WAV),
         ]
+        .map(|mut sound| {
+            for sample in &mut sound {
+                *sample *= SFX_GAIN;
+            }
+            sound
+        })
     });
     &all[effect.index()]
 }
